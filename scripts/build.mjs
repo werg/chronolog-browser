@@ -1,0 +1,51 @@
+// Compiles the companion (dist/src, dist/bin) and bundles the embeddable view into dist/client/viewer.js:
+// one file without imports, so it fits any app.
+import { spawn } from 'node:child_process'
+import { build } from 'esbuild'
+import { rm } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+const root = resolve(import.meta.dirname, '..')
+
+/** The reducer is text to the room's log. The view runs it too, as code: that needs no `eval` in the app. */
+const reducerPlugin = {
+  name: 'cb-reducer',
+  setup(b) {
+    b.onResolve({ filter: /^cb:reducer$/ }, () => ({ path: 'reducer', namespace: 'cb-reducer' }))
+    b.onLoad({ filter: /.*/, namespace: 'cb-reducer' }, async () => {
+      const { outputFiles } = await build({ entryPoints: [join(root, 'src/reducer.ts')], format: 'esm', write: false })
+      const { BROWSER_REDUCER_SOURCE } = await import(`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`)
+      return { contents: BROWSER_REDUCER_SOURCE, loader: 'js' }
+    })
+  },
+}
+
+/** The page runtime is text to the view, which writes it into the sandboxed frame. */
+const runtimePlugin = {
+  name: 'cb-runtime',
+  setup(b) {
+    b.onResolve({ filter: /^cb:runtime$/ }, () => ({ path: 'runtime', namespace: 'cb-runtime' }))
+    b.onLoad({ filter: /.*/, namespace: 'cb-runtime' }, async () => {
+      const entry = join(root, 'src/page/runtime.ts')
+      const { outputFiles } = await build({
+        entryPoints: [entry], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', minify: true, write: false, charset: 'ascii',
+        tsconfig: join(root, 'tsconfig.browser.json'), logLevel: 'warning',
+      })
+      return { contents: outputFiles[0].text, loader: 'text', watchFiles: [entry] }
+    })
+  },
+}
+
+const tsc = config => new Promise((ok, no) => {
+  spawn(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { cwd: root, stdio: 'inherit' })
+    .on('exit', code => (code ? no(new Error(`${config} does not compile`)) : ok()))
+})
+
+await rm(join(root, 'dist'), { recursive: true, force: true })
+await Promise.all([
+  tsc('tsconfig.json'), tsc('tsconfig.browser.json'),
+  build({
+    absWorkingDir: root, entryPoints: { viewer: 'src/client/embed.ts' }, outdir: 'dist/client', bundle: true, format: 'esm', platform: 'browser',
+    target: 'es2022', loader: { '.css': 'text' }, minify: true, plugins: [runtimePlugin, reducerPlugin], tsconfig: 'tsconfig.browser.json', logLevel: 'warning',
+  }),
+])

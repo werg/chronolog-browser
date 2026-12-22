@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT
+// The frame a shared page lives in, seen from outside: it holds the downloads, answers the
+// runtime's questions through `link`, and feeds it other people's actions in the log's order.
+import RUNTIME from 'cb:runtime'
+import type { PageHead, PageOp } from '../types.js'
+import type { Frame, Head } from '../shared/wire.js'
+
+/** No network, no storage, no origin. Everything comes in through one port. */
+const POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; media-src blob: data:; worker-src blob: data:; connect-src blob: data:; frame-src blob: data:; form-action 'none'"
+const BOOT = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${POLICY}"><script>${RUNTIME.replaceAll('</script', '<\\/script')}</script>`
+
+export const SECRET_SELECTORS = [
+  'input[type="password" i]', '[autocomplete*="cc-" i]', '[autocomplete*="-password" i]', '[autocomplete="one-time-code" i]', '[data-chronolog-redact]', '[data-sensitive]',
+]
+
+export interface Link { send(head: Head, body?: Uint8Array): void }
+
+export interface SandboxHandlers {
+  onOp(op: PageOp): void
+  onDraft(op: PageOp): void
+  /** The page wants to go somewhere. `auto`: by itself, not because of anyone. */
+  onOpen(to: { url: string; method?: string; type?: string; op: string | null; auto: boolean }, body?: Uint8Array): void
+  onMoved(at: { url: string; title: string }): void
+  /** An action found nothing to act on: this copy differs there. */
+  onMissed(): void
+  /** What happened here happened in another order than the log says. */
+  onDisorder(): void
+  /** The frame no longer holds the page. */
+  onLost(): void
+  onNotice(message: string): void
+}
+
+type Message = { t: string } & Record<string, any>
+interface Doc { port: MessagePort; frame: number[]; has: Set<string>; ready: boolean; queue: Message[] }
+interface Child { frame: number[]; port: MessagePort; still: boolean }
+/** An action that happened here. Typing takes a while: it has a beginning and an end. */
+interface Done { op: PageOp; /** Its place in the log; 0 while it has none. */ seq: number; /** Told to the page, or by it. */ told: boolean; began: number; ended: number; own: boolean; atMs: number }
+
+const here = (a: PageOp, b: PageOp): boolean => String(a.frame ?? '') === String(b.frame ?? '') && JSON.stringify(a.at?.host) === JSON.stringify(b.at?.host)
+  && (a.at?.id || b.at?.id ? a.at?.id === b.at?.id : a.at?.path === b.at?.path)
+
+/** Whether it matters that `b`, which comes after `a` in the log, may have come first here. */
+function wrong(a: Done, b: Done): boolean {
+  const [x, y] = [a.op, b.op]
+  // Texts are put together in the log's order wherever they were typed; strokes lie on top of each other.
+  if ((x.kind === 'text' && y.kind === 'text') || (x.kind === 'drag' && y.kind === 'drag')) return false
+  // The other pressed Enter in the middle of this text.
+  if (y.kind === 'text' && b.began < a.ended && here(x, y)) return true
+  if (a.ended < b.ended) return false
+  // Twice the same is the same in any order.
+  return !(x.kind === y.kind && x.kind !== 'select' && !x.px && here(x, y) && x.key === y.key && x.on === y.on && x.mods === y.mods)
+}
+
+/** How long an action may take to get into the log before nothing waits for it any more. */
+const UNSAID_MS = 5_000
+const TYPING_MS = 20_000
+/** Everyone's order is compared this far back. */
+const COMPARED = 100
+
+export async function unpack(bytes: Uint8Array, gz: boolean): Promise<ArrayBuffer> {
+  if (!gz) return bytes.slice().buffer as ArrayBuffer
+  return new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+}
+
+/** Downloads outlive pages, so the next page of the same site sends only what is new. */
+export class Downloads {
+  private readonly blobs = new Map<string, Frame>()
+
+  add(frame: Frame): void { this.blobs.set(String(frame.head.hash), frame) }
+
+  /** As it came. */
+  raw(hash: string): Frame | undefined { return this.blobs.get(hash) }
+
+  /** Told to the companion, so that nothing comes twice. */
+  get has(): string[] { return [...this.blobs.keys()] }
+
+  async get(hash: string): Promise<[string, string, ArrayBuffer] | null> {
+    const found = this.blobs.get(hash)
+    return found ? [hash, String(found.head.type), await unpack(found.body, Boolean(found.head.gz))] : null
+  }
+}
+
+let copies = 0
+let nextId = 1
+
+export class Sandbox {
+  readonly element: HTMLIFrameElement
+  private readonly docs = new Map<string, Doc>()
+  private readonly asked = new Map<number, { doc: Doc; id: number; child?: Child }>()
+  readonly copy = ++copies
+  private readonly sockets = new Set<string>()
+  private closed = false
+  private answered = false
+  private loaded = false
+  private live = false
+  private queued: Array<{ frame?: number[]; m: Message }> = []
+  /** Actions that happened here. */
+  private readonly done = new Map<string, Done>()
+  private clock = 0
+  /** Something secret was typed here, which no other copy could get back. */
+  holdsSecret = false
+
+  constructor(
+    readonly page: PageHead,
+    private readonly html: string,
+    private readonly downloads: Downloads,
+    private readonly link: Link,
+    private readonly on: SandboxHandlers,
+    /** Only repeats what was, and never asks anything new. */
+    private readonly replay = false,
+  ) {
+    const el = this.element = document.createElement('iframe')
+    el.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock')
+    el.setAttribute('title', 'Shared page')
+    el.setAttribute('referrerpolicy', 'no-referrer')
+    this.show(true)
+    el.srcdoc = BOOT
+    el.addEventListener('load', () => {
+      if (this.docs.size || this.closed) {
+        // Writing the page loads the frame again. If nobody answers, it went to another address by a
+        // way the runtime does not cover, and has to be opened anew.
+        if (this.closed) return
+        this.answered = false
+        this.docs.get('')?.port.postMessage({ t: 'ping' })
+        setTimeout(() => { if (!this.answered && !this.closed) this.on.onLost() }, 4000)
+        return
+      }
+      const { port1, port2 } = new MessageChannel()
+      el.contentWindow!.postMessage('cb-port', '*', [port1])
+      void this.begin(port2, [], page, html)
+    })
+  }
+
+  private async begin(port: MessagePort, frame: number[], head: PageHead | Omit<PageHead, 'id' | 'seed' | 'now'>, html: string, still = false): Promise<void> {
+    const doc: Doc = { port, frame, has: new Set(), ready: false, queue: [] }
+    this.docs.set(frame.join('.'), doc)
+    port.onmessage = ({ data }) => void this.hear(doc, data as Message)
+    const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
+    if (this.closed) return
+    const { id, seed, now } = this.page
+    port.postMessage({ t: 'document', page: { id, seed, now }, head, html, blobs, boot: BOOT, frame, still, secretSelectors: SECRET_SELECTORS })
+  }
+
+  private async fresh(doc: Doc, hashes: string[]): Promise<Array<[string, string, ArrayBuffer]>> {
+    const wanted = [...new Set(hashes)].filter(h => !doc.has.has(h))
+    for (const h of wanted) doc.has.add(h)
+    return (await Promise.all(wanted.map(h => this.downloads.get(h)))).filter(b => b !== null)
+  }
+
+  /** Something the page's runtime says. It is the site's word, not a member's: nothing here is trusted. */
+  private async hear(doc: Doc, m: Message): Promise<void> {
+    if (this.closed) return
+    const ask = (head: Head, body?: ArrayBuffer | null, child?: Child): void => {
+      const id = nextId++
+      this.asked.set(id, { doc, id: m.id, child })
+      this.link.send({ ...head, id, page: this.page.id }, body ? new Uint8Array(body) : undefined)
+    }
+    switch (m.t) {
+      case 'asset': return ask({ t: 'asset', url: m.url, kind: m.kind, from: m.from })
+      case 'fetch': return ask({ t: 'fetch', url: m.url, method: m.method, headers: m.headers, from: m.from, n: m.n, op: m.op, mine: m.mine, k: m.k }, m.body)
+      case 'child': {
+        const child: Child = { frame: m.frame, port: m.port, still: m.still }
+        if (child.frame.length > 6) return
+        return ask({ t: 'document', url: m.url, from: m.from, inline: m.inline !== null }, m.inline === null ? null : new TextEncoder().encode(m.inline).buffer as ArrayBuffer, child)
+      }
+      case 'ws-open':
+        this.sockets.add(m.key)
+        return this.link.send({ t: 'ws-open', copy: this.copy, page: this.page.id, key: m.key, url: m.url, protocols: m.protocols, from: m.from })
+      case 'ws-send': return this.link.send({ t: 'ws-send', copy: this.copy, key: m.key, binary: m.binary, op: m.op, mine: m.mine, k: m.k, i: m.i }, new Uint8Array(m.body))
+      case 'ws-close':
+        this.sockets.delete(m.key)
+        return this.link.send({ t: 'ws-close', copy: this.copy, key: m.key })
+      case 'cookie': return this.link.send({ t: 'cookie', value: m.value, url: m.url })
+      case 'op':
+        this.note(m.op, true, true)
+        return this.on.onOp({ ...m.op, pageId: this.page.id })
+      case 'draft':
+        this.note(m.op, false, true)
+        return this.on.onDraft({ ...m.op, pageId: this.page.id })
+      case 'did': {
+        const d = this.done.get(m.opId)
+        if (!d) return
+        d.ended = ++this.clock
+        d.began = Math.min(d.began, d.ended)
+        return this.compare()
+      }
+      // Typed, and taken back again
+      case 'nothing': return void this.done.delete(m.opId)
+      case 'open': return m.top ? this.on.onOpen({ url: m.url, method: m.method, type: m.type, op: m.op, auto: m.auto }, m.body && new Uint8Array(m.body)) : undefined
+      case 'moved': return doc.frame.length ? undefined : this.on.onMoved(m as never)
+      case 'missed': return this.on.onMissed()
+      case 'pong': return void (this.answered = true)
+      case 'place':
+        this.placed?.(m.place)
+        return void (this.placed = null)
+      case 'finished': return this.finishing?.()
+      case 'notice': return this.on.onNotice(String(m.message).slice(0, 300))
+      case 'watching': return this.on.onNotice('You are watching only. Ask the person sharing for control.')
+      case 'secret-refused': return this.on.onNotice('Only the person sharing can fill in passwords and card fields.')
+      case 'secret':
+        this.holdsSecret = true
+        this.link.send({ t: 'signed-in', url: m.url })
+        return this.on.onNotice('Passwords and card numbers stay on your computer: others do not see what you type here.')
+      case 'loaded':
+        doc.ready = true
+        doc.port.postMessage({ t: 'may', ...this.may })
+        for (const waiting of doc.queue.splice(0)) doc.port.postMessage(waiting)
+        if (doc.frame.length) {
+          if (this.live) doc.port.postMessage({ t: 'sync', live: true })
+          return
+        }
+        this.loaded = true
+        return this.flush()
+      case 'synced':
+        if (doc.frame.length) return
+        this.syncs.get(m.id)?.()
+        return void this.syncs.delete(m.id)
+    }
+  }
+
+  /** A frame from the hoster that belongs to this page. */
+  async take({ head, body }: Frame): Promise<void> {
+    if (this.closed) return
+    if (head.t === 'reply') {
+      const { id } = head
+      const asked = this.asked.get(id as number)
+      if (!asked) return
+      if (!head.stream) this.asked.delete(id as number)
+      const { doc, child } = asked
+      if (child) {
+        if (head.document) await this.begin(child.port, child.frame, head.document as PageHead, new TextDecoder().decode(await unpack(body, Boolean(head.gz))), child.still)
+        return
+      }
+      const hashes = head.modules ? Object.values(head.modules as Record<string, string>) : head.hash ? [String(head.hash)] : []
+      const blobs = await this.fresh(doc, hashes)
+      const bytes = hashes.length ? null : await unpack(body, Boolean(head.gz))
+      doc.port.postMessage({ ...head, id: asked.id, blobs, body: bytes }, [...(bytes ? [bytes] : [])])
+      if (head.stream) (asked as { open?: boolean }).open = true
+    } else if (head.t === 'part') {
+      const asked = this.asked.get(head.id as number)
+      if (!asked) return
+      asked.doc.port.postMessage({ t: 'part', stream: asked.id, end: head.end, body: body.slice().buffer })
+      if (head.end) this.asked.delete(head.id as number)
+    } else if (head.t.startsWith('ws-')) {
+      if (head.copy !== this.copy) return
+      const doc = this.docs.get(String(head.key).split('|')[0])
+      doc?.port.postMessage({ ...head, body: body.slice().buffer })
+    }
+  }
+
+  private tell(frame: number[] | undefined, m: Message): void {
+    const doc = this.docs.get((frame ?? []).join('.'))
+    if (doc?.ready) doc.port.postMessage(m)
+    else doc?.queue.push(m)
+  }
+
+  private note(op: PageOp, ended: boolean, own: boolean): Done {
+    let d = this.done.get(op.opId)
+    if (!d) this.done.set(op.opId, d = { op, seq: 0, told: false, began: ++this.clock, ended: 0, own, atMs: Date.now() })
+    if (op.at) d.op = op
+    if (ended) {
+      d.told = true
+      d.ended = ++this.clock
+      d.atMs = Date.now()
+    }
+    return d
+  }
+
+  /** The last action that happened here. */
+  get last(): string | null {
+    let last: Done | null = null
+    for (const d of this.done.values()) if (d.ended > (last?.ended ?? 0)) last = d
+    return last?.op.opId ?? null
+  }
+
+  /** The log after `after`, in its order. What is new here happens; texts also hear where in the log they ended up. */
+  perform(ops: PageOp[], after = Infinity): void {
+    this.inLog = { ids: new Set(ops.map(o => o.opId)), after }
+    let changed = false
+    for (const op of ops) {
+      const seq = op.seq ?? 0
+      const known = this.done.get(op.opId)
+      if (known?.told && known.seq === seq && seq) continue
+      changed = true
+      if (!known?.told) {
+        // Only letters that showed before count as its beginning.
+        Object.assign(known ?? this.note(op, false, false), { seq, told: true, ...(known ? {} : { began: Infinity }) })
+        this.queued.push({ frame: op.frame, m: { t: 'op', op } })
+      } else {
+        known.seq = seq
+        if (op.kind === 'text') this.queued.push({ frame: op.frame, m: { t: 'seq', opId: op.opId, seq } })
+      }
+    }
+    this.flush()
+    if (changed) this.compare()
+  }
+
+  private inLog = { ids: new Set<string>(), after: Infinity }
+  private compare(): void { if (this.disordered()) this.on.onDisorder() }
+
+  /** Whether actions here took another order than the log's, or the log refused one after all. */
+  private disordered(): boolean {
+    const { ids, after } = this.inLog
+    const recent = [...this.done.values()].filter(d => d.ended && d.seq).sort((a, b) => a.seq - b.seq).slice(-COMPARED)
+    return recent.some((b, i) => (b.seq > after && !ids.has(b.op.opId)) || recent.slice(0, i).some(a => wrong(a, b)))
+  }
+
+  /** This person is in the middle of something, or it is still on its way to the log. */
+  get busy(): boolean {
+    const now = Date.now()
+    return [...this.done.values()].some(d => d.own && !d.seq && now - d.atMs < (d.ended ? UNSAID_MS : TYPING_MS))
+  }
+
+  /** Goes up with everything that happens. */
+  get age(): number { return this.clock }
+
+  /** Whether everything in the log that happened in the other copy happened here too. */
+  covers(other: Sandbox): boolean { return [...other.done].every(([id, d]) => !d.seq || Boolean(this.done.get(id)?.ended)) }
+
+  private flush(): void {
+    if (!this.loaded) return
+    for (const { frame, m } of this.queued.splice(0)) this.tell(frame, m)
+    for (const m of this.unsent.splice(0)) this.tell([], m)
+    if (this.live) return
+    if (this.replay) return
+    this.live = true
+    for (const { frame } of this.docs.values()) if (frame.length) this.tell(frame, { t: 'sync', live: true })
+    void this.sync()
+  }
+
+  private readonly syncs = new Map<number, () => void>()
+  private readonly unsent: Message[] = []
+  /** Until the page shows and has repeated everything it was told so far. */
+  sync(): Promise<void> {
+    return new Promise(resolve => {
+      const id = nextId++
+      this.syncs.set(id, resolve)
+      const m = { t: 'sync', id, live: !this.replay }
+      if (this.loaded) this.tell([], m)
+      else this.unsent.push(m)
+    })
+  }
+
+  draft(op: PageOp): void {
+    if (!this.loaded || this.done.get(op.opId)?.told) return
+    this.note(op, false, false)
+    this.tell(op.frame, { t: 'draft', op })
+  }
+
+  private placed: ((place: unknown) => void) | null = null
+  /** Where this person is on the page: scrolled, focus, caret. */
+  place(): Promise<unknown> {
+    return new Promise(resolve => {
+      this.placed = resolve
+      this.tell([], { t: 'place' })
+    })
+  }
+  private finishing: (() => void) | null = null
+  /** What is being typed here counts as said now. */
+  finish(): Promise<void> {
+    const docs = [...this.docs.values()].filter(d => d.ready)
+    return new Promise(resolve => {
+      let left = docs.length
+      this.finishing = () => { if (--left <= 0) resolve() }
+      if (!left) return resolve()
+      for (const { port } of docs) port.postMessage({ t: 'finish' })
+      setTimeout(resolve, 500)
+    })
+  }
+  restore(place: unknown): void { this.tell([], { t: 'restore', place }) }
+
+  /** Out of sight, a copy goes on following. */
+  show(visible: boolean): void {
+    const { element: el } = this
+    el.style.visibility = visible ? '' : 'hidden'
+    el.inert = !visible
+    el.dataset.testid = visible ? 'shared-browser-frame' : 'hidden-frame'
+  }
+
+  private may = { act: true, secrets: true }
+  allow(act: boolean, secrets: boolean): void {
+    if (this.may.act === act && this.may.secrets === secrets) return
+    this.may = { act, secrets }
+    for (const doc of this.docs.values()) if (doc.ready) doc.port.postMessage({ t: 'may', act, secrets })
+  }
+
+  remove(): void {
+    if (this.closed) return
+    this.closed = true
+    for (const key of this.sockets) this.link.send({ t: 'ws-close', copy: this.copy, key })
+    for (const { port } of this.docs.values()) port.close()
+    this.element.remove()
+  }
+}

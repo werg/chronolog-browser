@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+// Turns a site's documents, scripts and styles into what the sandboxed page can run, once for everyone.
+import { createHash } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
+import type { DocumentHead, Need } from '../types.js'
+import type { RewriteService } from '../rewriter/rewrite-service.js'
+import { rewriteCss } from '../rewriter/css-rewriter.js'
+import { rewriteHtml } from '../rewriter/html-rewriter.js'
+import { unminifyJs } from '../rewriter/unminify.js'
+import { isCruftUrl } from '../rewriter/ux.js'
+import { EMPTY_STORAGE, type Fetcher, type PageRequest, type SiteResponse } from './fetcher.js'
+
+export interface Blob_ { hash: string; type: string; bytes: Uint8Array; gz: boolean; /** Unpacked size. */ size: number }
+export interface Asset { blob: Blob_ | null; status: number; imports: string[]; workerScripts?: string[] }
+export type AssetKind = 'raw' | 'script' | 'module' | 'style'
+
+const MAX_CACHE_BYTES = 256 * 1024 * 1024
+const MAX_MODULES = 3000
+const MAX_CSS_DEPTH = 5
+const TEXT_RE = /^(?:text\/|application\/(?:[\w.+-]*json|[\w.+-]*javascript|[\w.+-]*xml|wasm)|image\/svg|font\/(?:ttf|otf))/i
+
+export function pack(bytes: Uint8Array, type: string): Blob_ {
+  const hash = createHash('sha256').update(type).update('\0').update(bytes).digest('base64url').slice(0, 22)
+  const small = bytes.length > 300 && TEXT_RE.test(type) ? gzipSync(bytes, { level: 7 }) : null
+  return small && small.length < bytes.length * 0.95
+    ? { hash, type, bytes: new Uint8Array(small), gz: true, size: bytes.length }
+    : { hash, type, bytes, gz: false, size: bytes.length }
+}
+
+function decodeText({ bytes, headers }: SiteResponse, sniffHtml = false): string {
+  let label = /charset=["']?([\w-]+)/i.exec(headers['content-type'] ?? '')?.[1]
+  if (!label && sniffHtml) label = /<meta[^>]+charset=["']?([\w-]+)/i.exec(Buffer.from(bytes.subarray(0, 2048)).toString('latin1'))?.[1]
+  try {
+    return new TextDecoder(label ?? 'utf-8').decode(bytes)
+  } catch {
+    return new TextDecoder().decode(bytes)
+  }
+}
+
+const escapeHtml = (s: string): string => s.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`)
+const SCRIPTISH = /['"]([^'"\s]+\.m?js(?:\?[^'"]*)?)['"]/gi
+const DIRISH = /['"]((?:https?:\/\/[^'"]+|\/)[^'"]*\/)['"]/gi
+const MAX_PREFETCH = 40
+
+/** Script addresses a page may write later with document.write, which cannot wait for a download. */
+function writtenScripts(html: string, base: string): string[] {
+  const dirs = new Set<string>([base])
+  for (const m of html.matchAll(DIRISH)) {
+    try { dirs.add(new URL(m[1], base).href) } catch { /* ignored */ }
+  }
+  const found = new Set<string>()
+  for (const m of html.matchAll(SCRIPTISH)) {
+    for (const dir of dirs) {
+      try {
+        const url = new URL(m[1], dir).href
+        if (/^https?:/i.test(url)) found.add(url)
+      } catch { /* ignored */ }
+    }
+    if (found.size >= MAX_PREFETCH) break
+  }
+  return [...found].filter(url => !isCruftUrl(url)).slice(0, MAX_PREFETCH)
+}
+const errorPage = (title: string, detail: string): string =>
+  `<!doctype html><title>${escapeHtml(title)}</title><body style="font:16px/1.5 system-ui;max-width:34em;margin:15vh auto;padding:0 20px"><h1 style="font-size:22px">${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p>`
+
+const PROBLEMS: Record<string, string> = {
+  'private-address': 'This address is on a private network. Start the companion with --allow-private-net to share it.',
+  'no-such-site': 'There is no site at this address.', unreachable: 'The site did not answer.', 'too-slow': 'The site took too long to answer.',
+  'hoster-said-no': 'The person sharing did not allow this.', 'read-only-sign-in': 'The person sharing allows only reading on this site.',
+}
+
+export class Site {
+  private readonly assets = new Map<string, Promise<Asset>>()
+  private cached = 0
+
+  constructor(private readonly fetcher: Fetcher, private readonly rewriter: RewriteService, private readonly readable = false) {}
+
+  /** A GET that is the same for everyone, prepared for its use. */
+  asset(url: string, kind: AssetKind, from: string, bare = false): Promise<Asset> {
+    const key = `${kind} ${bare ? 'bare ' : ''}${url}`
+    const known = this.assets.get(key)
+    if (known) {
+      this.assets.delete(key)
+      this.assets.set(key, known)
+      return known
+    }
+    const made = this.make(url, kind, from, bare)
+    this.assets.set(key, made)
+    void made.then(({ blob }) => {
+      if (!blob) return void this.assets.delete(key)
+      this.cached += blob.bytes.length
+      for (const [oldKey, old] of this.assets) {
+        if (this.cached <= MAX_CACHE_BYTES) break
+        this.assets.delete(oldKey)
+        void old.then(a => { this.cached -= a.blob?.bytes.length ?? 0 })
+      }
+    })
+    return made
+  }
+
+  private async make(url: string, kind: AssetKind, from: string, bare: boolean): Promise<Asset> {
+    if ((kind === 'script' || kind === 'module') && isCruftUrl(url)) {
+      return { blob: pack(Buffer.from(''), 'text/javascript'), status: 200, imports: [] }
+    }
+    if (kind === 'style' && isCruftUrl(url)) {
+      return { blob: pack(Buffer.from(''), 'text/css'), status: 200, imports: [] }
+    }
+    const res = await this.fetcher.fetch({ url, method: 'GET', headers: {}, body: null, from, bare })
+    if (res.status >= 400 || res.stream) return { blob: null, status: res.status, imports: [] }
+    const type = res.headers['content-type'] ?? 'application/octet-stream'
+    if (kind === 'raw') return { blob: pack(res.bytes, type), status: res.status, imports: [] }
+    const text = decodeText(res)
+    if (kind === 'style') return { blob: pack(Buffer.from(await this.style(text, res.url, from, bare)), 'text/css'), status: res.status, imports: [] }
+    // JSON and CSS modules are rare; anything else a module imports is script.
+    const { code, imports, workerScripts } = await this.rewriter.rewrite(text, { baseUrl: res.url, isModule: kind === 'module' })
+    return { blob: pack(Buffer.from(code), 'text/javascript'), status: res.status, imports, ...(workerScripts?.length ? { workerScripts } : {}) }
+  }
+
+  /** Rewritten CSS with its imports in place, since the sandbox could not load them. */
+  private async style(text: string, base: string, from: string, bare: boolean, depth = 0): Promise<string> {
+    const css = rewriteCss(text, { baseUrl: base })
+    const imports = [...css.matchAll(/@import\s+url\("([^"]+)"\)\s*([^;]*);/gi)]
+    if (!imports.length || depth >= MAX_CSS_DEPTH) return css
+    let out = ''
+    let at = 0
+    for (const [index, m] of imports.entries()) {
+      out += css.slice(at, m.index)
+      at = m.index + m[0].length
+      if (index > 40) continue
+      const res = await this.fetcher.fetch({ url: m[1], method: 'GET', headers: {}, body: null, from, bare })
+      if (res.status >= 400) continue
+      const inner = await this.style(decodeText(res), res.url, from, bare, depth + 1)
+      const conditions = m[2].trim()
+      const layer = /^layer(?:\(([^)]*)\))?\s*/i.exec(conditions)
+      const media = layer ? conditions.slice(layer[0].length) : conditions
+      const wrapped = media ? (/^supports/i.test(media) ? `@supports ${media.slice(8)}{${inner}}` : `@media ${media}{${inner}}`) : inner
+      out += layer ? `@layer ${layer[1] ?? ''}{${wrapped}}` : wrapped
+    }
+    return out + css.slice(at)
+  }
+
+  /** Everything `entries` import, however deep: absolute address -> blob. */
+  async modules(entries: string[], from: string, importMap: Record<string, string> = {}, guest = false): Promise<Map<string, Blob_ | null>> {
+    const found = new Map<string, Blob_ | null>()
+    const visit = async (name: string): Promise<void> => {
+      const url = resolveBare(name, importMap)
+      if (!url || found.has(url) || found.size >= MAX_MODULES) return
+      if (isCruftUrl(url)) {
+        found.set(url, pack(Buffer.from(''), 'text/javascript'))
+        return
+      }
+      found.set(url, null)
+      const { blob, imports } = await this.asset(url, 'module', from, guest && this.fetcher.isClosed(url))
+      found.set(url, blob)
+      await Promise.all(imports.map(visit))
+    }
+    await Promise.all(entries.map(visit))
+    return found
+  }
+
+  async document(request: PageRequest, inline?: string): Promise<{ head: DocumentHead; html: Uint8Array; blobs: Blob_[] }> {
+    const res: SiteResponse = inline === undefined ? await this.fetcher.fetch(request)
+      : { status: 200, headers: { 'content-type': 'text/html;charset=utf-8' }, url: request.url, bytes: Buffer.from(inline) }
+    const type = res.headers['content-type'] ?? 'text/html'
+    const problem = res.headers['x-shared-browser']
+    const { url } = res
+    let source: string
+    if (problem) source = errorPage('This page can’t be opened', PROBLEMS[problem] ?? 'The site did not answer.')
+    else if (/html|^$/i.test(type)) source = decodeText(res, true)
+    else if (/^image\//i.test(type)) source = `<!doctype html><body style="margin:0;display:grid;place-items:center;min-height:100vh"><img src="${escapeHtml(url)}" alt="">`
+    else if (/^text\/|json|xml/i.test(type)) source = `<!doctype html><body><pre style="white-space:pre-wrap">${escapeHtml(decodeText(res))}</pre>`
+    else source = errorPage('This file can’t be shown here', `${url} is a download (${type}).`)
+
+    const { html, baseUrl, needs, imports, importMap } = rewriteHtml(source, url, this.readable ? { unminify: unminifyJs } : {})
+    const from = url
+    const guest = Boolean(request.guest)
+    const loadedAssets = await Promise.all(needs.map(n => this.asset(n.url, n.kind, from, guest && this.fetcher.isClosed(n.url))))
+    const loaded = loadedAssets.map(a => a.blob)
+    const mods = await this.modules([
+      ...imports,
+      ...loadedAssets.flatMap(a => a.imports),
+      ...needs.filter(n => n.kind === 'module').map(n => n.url),
+      ...Object.values(importMap).filter(u => !u.endsWith('/')),
+    ], from, importMap, request.guest)
+    const list: Need[] = needs.map((n, i) => ({ url: n.url, hash: loaded[i]?.hash ?? null }))
+    const blobs = loaded.filter(b => b !== null)
+    const known = new Set(list.map(n => n.url))
+    const extra = [...new Set([...writtenScripts(html, baseUrl), ...loadedAssets.flatMap(a => a.workerScripts ?? [])])].filter(script => !known.has(script))
+    for (const script of extra) known.add(script)
+    await Promise.all(extra.map(async script => {
+      const blob = (await this.asset(script, 'script', from, guest && this.fetcher.isClosed(script))).blob
+      if (!blob) return
+      list.push({ url: script, hash: blob.hash })
+      blobs.push(blob)
+    }))
+    const map: Record<string, string> = {}
+    const seenHash = new Set(blobs.map(b => b.hash))
+    const indexOf = new Map(list.map((n, i) => [n.url, i]))
+    for (const [address, blob] of mods) {
+      if (!blob) continue
+      let index = indexOf.get(address)
+      if (index === undefined) {
+        index = list.push({ url: address, hash: blob.hash }) - 1
+        indexOf.set(address, index)
+      }
+      if (!seenHash.has(blob.hash)) {
+        seenHash.add(blob.hash)
+        blobs.push(blob)
+      }
+      map[address] = `cbres:${index}:`
+    }
+    for (const [name, target] of Object.entries(importMap)) if (map[target]) map[name] = map[target]
+    const withMap = Object.keys(map).length ? `<script type="importmap">${JSON.stringify({ imports: map }).replaceAll('<', '\\u003c')}</script>` : ''
+    const doctype = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i.exec(html)?.[0] ?? ''
+    const rest = html.slice(doctype.length)
+    // Ahead of everything the site wrote, so its first script already finds its address and imports.
+    const open = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<html[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<head[^>]*>)?/i.exec(rest)![0]
+    const full = `${doctype}${open}<base href="${escapeHtml(baseUrl)}">${withMap}${rest.slice(open.length)}`
+    const closed = Boolean(request.guest) && this.fetcher.isClosed(url)
+    return { head: { url, status: res.status, needs: list, cookies: closed ? [] : await this.fetcher.cookiesForScripts(url), storage: closed ? EMPTY_STORAGE : await this.fetcher.storageForScripts(url) }, html: Buffer.from(full), blobs }
+  }
+
+  clear(): void {
+    this.assets.clear()
+    this.cached = 0
+  }
+}
+
+function resolveBare(name: string, map: Record<string, string>): string | null {
+  if (map[name]) return map[name]
+  if (/^https?:/i.test(name)) return name
+  // `"lib/": "https://…/lib/"` maps everything below it.
+  const prefix = Object.keys(map).filter(k => k.endsWith('/') && name.startsWith(k)).sort((a, b) => b.length - a.length)[0]
+  return prefix ? map[prefix] + name.slice(prefix.length) : null
+}

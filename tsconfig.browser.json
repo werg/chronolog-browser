@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": [],
+    "noEmit": true
+  },
+  "include": ["src/types.ts", "src/shared/*.ts", "src/client/*.ts", "src/page/*.ts", "src/rewriter/js-rewriter.ts", "src/rewriter/html-rewriter.ts", "src/rewriter/css-rewriter.ts", "src/rewriter/url.ts", "src/rewriter/ux.ts"]
+}
