@@ -84,6 +84,8 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   const soloButton = button('Just me', 'Use the page by yourself for a while. The others see nothing of it, and nothing is submitted.', () => room.setSolo(!room.solo))
   const catchUpButton = button('Catch up', 'Someone did something your page does not have. Open it again as it is for the others.', () => room.catchUpNow())
   let personal: PersonalSite[] = []
+  const leftovers = h('div', { class: 'leftovers hidden', role: 'region', 'aria-label': 'Leftover overlays' })
+  let look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean } | null = null
   const people = h('div', { class: 'people hidden' })
   const peopleButton = button('People', 'Who may control the page', () => { people.classList.toggle('hidden'); paintPeople() })
   const takeOverButton = button('Share mine instead', 'Share a browser from this computer instead', () => { offering = true; paint() })
@@ -93,7 +95,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   const notices = h('div', { class: 'notices', 'aria-live': 'polite' })
   const card = h('div', { class: 'start' })
   const stage = h('div', { class: 'stage' }, requests, notices, card)
-  const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), h('div', { class: 'top' }, form, status, catchUpButton, soloButton, peopleButton, recordingsButton, takeOverButton, stopButton), people, stage)
+  const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), h('div', { class: 'top' }, form, status, catchUpButton, soloButton, peopleButton, recordingsButton, takeOverButton, stopButton), leftovers, people, stage)
   container.append(root)
 
   form.addEventListener('submit', ev => {
@@ -138,6 +140,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     onAnswered: id => requests.querySelector(`[data-id="${CSS_escape(id)}"]`)?.remove(),
     onNotice: notice,
     onPersonal: sites => { personal = sites; paint() },
+    onLook: next => { look = next; paintLook() },
     onMode: () => paint(),
     onHostEnded: reason => {
       requests.replaceChildren()
@@ -202,6 +205,21 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       card.classList.toggle('hidden', !shows)
     }
     if (!people.classList.contains('hidden')) paintPeople()
+    paintLook()
+  }
+
+  function paintLook(): void {
+    const host = Boolean(room.isHost && room.host && room.page)
+    const items = look?.leftovers ?? []
+    const trouble = Boolean(look && (look.scrollLocked || look.contentHidden))
+    leftovers.classList.toggle('hidden', !host || (!items.length && !trouble))
+    if (!host) return leftovers.replaceChildren()
+    leftovers.replaceChildren(
+      ...(trouble ? [h('p', { class: 'small' }, look!.contentHidden ? 'The story is hidden on this copy.' : 'Scrolling is locked on this copy.')] : []),
+      ...items.map(item => h('div', { class: 'leftover' },
+        h('span', {}, item.text || item.selector),
+        button('Hide', `Hide ${item.selector} for everyone`, () => room.hide(item.selector)))),
+    )
   }
 
   const waitCard = (host: string): HTMLElement => room.link === 'failed'

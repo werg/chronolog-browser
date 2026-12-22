@@ -61,6 +61,8 @@ interface OpenPage {
   over: boolean
   /** Embedded documents opened just now. */
   frames: Map<string, { atMs: number; made: ReturnType<Site['document']> }>
+  /** Leftover overlays the hoster hid for everyone. */
+  hides: string[]
 }
 
 export interface CompanionOptions extends FetcherOptions {
@@ -112,6 +114,7 @@ export class Companion extends EventEmitter {
     const { head, html, blobs } = this.page
     this.give(peer, blobs)
     this.send(peer, { t: 'page', page: head, gz: html.gz }, html.bytes)
+    for (const selector of this.page.hides) this.send(peer, { t: 'hide', selector })
   }
 
   /** The hoster's tab connected, or connected again. */
@@ -141,7 +144,7 @@ export class Companion extends EventEmitter {
     const head: PageHead = { ...made.head, id: randomBytes(9).toString('base64url'), by, seed: randomInt(1, 2 ** 31), now: Date.now() }
     return {
       asked: new Set(), waiting: new Set(), origins: new Set([new URL(head.url).origin]), head, html: pack(made.html, 'text/html'), blobs: made.blobs,
-      records: new Map(), sockets: new Set(), bytes: 0, acted: new Set(), changedAt: 0, over: false, frames: new Map(),
+      records: new Map(), sockets: new Set(), bytes: 0, acted: new Set(), changedAt: 0, over: false, frames: new Map(), hides: [],
     }
   }
 
@@ -264,6 +267,14 @@ export class Companion extends EventEmitter {
           })
         }
         case 'decide': return peer ? undefined : this.fetcher.decide(str(head.id), head.decision as ApprovalDecision)
+        case 'hide': {
+          if (peer || !this.page) return
+          const selector = str(head.selector, 200).trim()
+          if (!selector || /[{}<>]/.test(selector) || this.page.hides.includes(selector) || this.page.hides.length >= 20) return
+          this.page.hides.push(selector)
+          this.broadcast({ t: 'hide', selector })
+          return
+        }
         case 'asset': return await this.asset(peer, head)
         case 'fetch': return await this.answer(peer, head, body)
         case 'document': {

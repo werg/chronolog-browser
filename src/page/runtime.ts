@@ -32,6 +32,7 @@ type Bag = Record<PropertyKey, any>
   if (win.__cb_ready) return
   Object.defineProperty(win, '__cb_ready', { value: true })
   const realSetTimeout = window.setTimeout.bind(window)
+  const realClearTimeout = window.clearTimeout.bind(window)
   const realAdd = EventTarget.prototype.addEventListener
   const realFetch = window.fetch.bind(window)
   const { apply } = Reflect
@@ -68,6 +69,9 @@ type Bag = Record<PropertyKey, any>
       try { return new URL(String(raw), base).href } catch { return String(raw) }
     }
     const isWeb = (url: string): boolean => /^https?:/i.test(url)
+    const cruftUrl = (url: string): boolean => isCruftUrl(url, here.href)
+    const cruftPixel = (url: string): boolean => isCruftPixel(url, here.href)
+    const cruftInline = (code: string): boolean => isCruftInline(code, here.href)
 
     // ---- Which action is the cause of what runs now ----
     let op: string | null = null
@@ -296,8 +300,9 @@ type Bag = Record<PropertyKey, any>
       if (node instanceof HTMLElement || node instanceof SVGElement) node.style.setProperty('display', 'none', 'important')
     }
     const wallUp = (): boolean => !!document.querySelector(WALL_SELECTOR)
+    const extraHides = new Set<string>()
     const unlockWall = (): void => {
-      if (!document.body || !wallUp()) return
+      if (!document.body || (!wallUp() && !extraHides.size)) return
       const html = document.documentElement
       const body = document.body
       if (html.style.overflow === 'hidden') html.style.removeProperty('overflow')
@@ -307,12 +312,81 @@ type Bag = Record<PropertyKey, any>
         if (body.style.position === 'static') body.style.removeProperty('position')
       }
     }
+    const contentRoot = (node: Element): boolean => {
+      const tag = node.tagName.toLowerCase()
+      return tag === 'html' || tag === 'body' || tag === 'article' || tag === 'main' || node.getAttribute('role') === 'main'
+    }
+    const hideSelector = (selector: string): void => {
+      try {
+        for (const node of document.querySelectorAll(selector)) {
+          if (contentRoot(node)) continue
+          node.setAttribute('hidden', '')
+          if (node instanceof HTMLElement || node instanceof SVGElement) node.style.setProperty('display', 'none', 'important')
+        }
+      } catch { /* not a selector this browser reads */ }
+    }
+    const applyHides = (): void => {
+      if (!extraHides.size) return
+      let style = document.getElementById('cb-hide')
+      if (!style) {
+        style = document.createElement('style')
+        style.id = 'cb-hide'
+        ;(document.head || document.documentElement)?.append(style)
+      }
+      style.textContent = [...extraHides].map(s => `${s}:not(html):not(body):not(article):not(main):not([role="main"]){display:none!important;visibility:hidden!important;pointer-events:none!important}`).join('')
+      for (const selector of extraHides) hideSelector(selector)
+      unlockWall()
+    }
+    const leftoverUp = (): boolean => extraHides.size > 0 && [...extraHides].some(selector => {
+      try { return [...document.querySelectorAll(selector)].some(node => !contentRoot(node)) } catch { return false }
+    })
     const hideCruft = (root: ParentNode): void => {
       if (root instanceof Element) hideOne(root)
       for (const node of root.querySelectorAll(CRUFT_SELECTOR)) hideOne(node)
+      applyHides()
       unlockWall()
     }
-    const keepScroll = (event: Event): void => { if (wallUp()) event.stopImmediatePropagation() }
+    const keepScroll = (event: Event): void => { if (wallUp() || leftoverUp()) event.stopImmediatePropagation() }
+    const look = (): void => {
+      try {
+        if (!document.body) return
+        const leftovers: Array<{ selector: string; text: string }> = []
+        const seen = new Set<string>()
+        const vw = Math.max(1, window.innerWidth)
+        const vh = Math.max(1, window.innerHeight)
+        for (const el of document.body.querySelectorAll('*')) {
+          if (leftovers.length >= 8) break
+          if (!(el instanceof HTMLElement) || contentRoot(el)) continue
+          const st = getComputedStyle(el)
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05) continue
+          const rect = el.getBoundingClientRect()
+          if (rect.width < 40 || rect.height < 24) continue
+          const name = `${el.id} ${el.className} ${el.getAttribute('aria-label') ?? ''}`
+          const overlayish = /(?:overlay|modal|banner|popup|gate|interstitial|consent|cookie|paywall|reg-?wall)/i.test(name)
+          const covers = rect.width * rect.height > vw * vh * 0.25
+          const fixed = st.position === 'fixed' || st.position === 'sticky'
+          if (!overlayish && !(fixed && covers)) continue
+          const selector = el.id ? `#${CSS.escape(el.id)}` : el.classList.length ? `.${CSS.escape(el.classList[0]!)}` : ''
+          if (!selector || seen.has(selector)) continue
+          seen.add(selector)
+          leftovers.push({ selector, text: (el.innerText || '').trim().slice(0, 80) })
+        }
+        const htmlStyle = getComputedStyle(document.documentElement)
+        const bodyStyle = getComputedStyle(document.body)
+        const root = document.querySelector('article, main, [role="main"]')
+        post({
+          t: 'look',
+          leftovers,
+          scrollLocked: htmlStyle.overflowY === 'hidden' || bodyStyle.overflowY === 'hidden' || document.body.style.height === '100vh',
+          contentHidden: Boolean(root && (getComputedStyle(root).display === 'none' || getComputedStyle(root).visibility === 'hidden')),
+        })
+      } catch { /* a look is only a hint for the hoster */ }
+    }
+    let lookWait = 0
+    const scheduleLook = (): void => {
+      realClearTimeout(lookWait)
+      lookWait = realSetTimeout(look, 250) as unknown as number
+    }
     const cruftScript = URL.createObjectURL(new Blob([''], { type: 'text/javascript' }))
 
     Object.defineProperty(win, '__cb_loc', { configurable: true, get: () => address, set: go })
@@ -359,9 +433,9 @@ type Bag = Record<PropertyKey, any>
     const ready = new Map<string, string>()
     /** The local address of something on the site, or null when the site does not have it. */
     const asset = (url: string, kind: 'raw' | 'script' | 'style'): Promise<string | null> => {
-      if (kind === 'script' && isCruftUrl(url)) return Promise.resolve(cruftScript)
-      if (kind === 'style' && isCruftUrl(url)) return Promise.resolve(URL.createObjectURL(new Blob([''], { type: 'text/css' })))
-      if (kind === 'raw' && isCruftPixel(url)) return Promise.resolve(null)
+      if (kind === 'script' && cruftUrl(url)) return Promise.resolve(cruftScript)
+      if (kind === 'style' && cruftUrl(url)) return Promise.resolve(URL.createObjectURL(new Blob([''], { type: 'text/css' })))
+      if (kind === 'raw' && cruftPixel(url)) return Promise.resolve(null)
       const key = `${kind} ${url}`
       let found = assets.get(key)
       if (!found) {
@@ -417,7 +491,7 @@ type Bag = Record<PropertyKey, any>
     let catchingUp = true
     const turns = new Map<string, number>()
     const TELEMETRY = /\/(?:ajax\/bz|a\/bz|logging_client_events|api\/telemetry|beacon|analytics|__telemetry|collect|g\/collect|pagead)(?:[/?#]|$)/i
-    const unneeded = (url: string): boolean => TELEMETRY.test(url) || isCruftUrl(url) || isCruftPixel(url)
+    const unneeded = (url: string): boolean => TELEMETRY.test(url) || cruftUrl(url) || cruftPixel(url)
     const streams = new Map<number, ReadableStreamDefaultController<Uint8Array>>()
 
     async function request(url: string, method: string, headers: Record<string, string>, body: ArrayBuffer | null): Promise<Response> {
@@ -911,12 +985,12 @@ type Bag = Record<PropertyKey, any>
       const url = absolute(raw)
       remember(el, name, raw)
       const isScript = el instanceof HTMLScriptElement
-      if (isScript && isCruftUrl(url)) {
+      if (isScript && cruftUrl(url)) {
         setNow(el, name, cruftScript)
         realSetTimeout(() => el.dispatchEvent(new Event('load')), 0)
         return
       }
-      if (!isScript && isCruftUrl(url)) {
+      if (!isScript && cruftUrl(url)) {
         realSetTimeout(() => el.dispatchEvent(new Event('load')), 0)
         return
       }
@@ -941,7 +1015,7 @@ type Bag = Record<PropertyKey, any>
       const own = mine
       const module = isScript && el.type === 'module'
       const got = module
-        ? (isCruftUrl(url) ? Promise.resolve(cruftScript) : ask({ t: 'asset', url, kind: 'module', from: here.href }).then(m => { keep(m.blobs ?? []); return local.get(m.modules?.[url]) ?? null }))
+        ? (cruftUrl(url) ? Promise.resolve(cruftScript) : ask({ t: 'asset', url, kind: 'module', from: here.href }).then(m => { keep(m.blobs ?? []); return local.get(m.modules?.[url]) ?? null }))
         : asset(url, isScript ? 'script' : 'style')
       const before = inOrder
       const ready = got.then(async found => {
@@ -970,7 +1044,7 @@ type Bag = Record<PropertyKey, any>
       const code = (apply(realText.get!, el, []) as string | null) ?? ''
       if (!code.trim()) return
       rewrittenScripts.add(el)
-      if (isCruftInline(code)) return void apply(realText.set!, el, [''])
+      if (cruftInline(code)) return void apply(realText.set!, el, [''])
       const next = rewriteJsDetailed(code, { baseUrl: baseOf(), isModule: kind === 'module' }).code
       if (next !== code) apply(realText.set!, el, [next])
     }
@@ -982,7 +1056,7 @@ type Bag = Record<PropertyKey, any>
     }
     const written = (parts: unknown[]): string => {
       const html = parts.map(String).join('')
-      const { html: next } = rewriteHtml(html, baseOf(), { embed: false })
+      const { html: next } = rewriteHtml(html, baseOf(), { embed: false, pageUrl: here.href })
       return next.replace(/\b(src|href)="(https?:[^"]+)"/gi, (all, attr: string, url: string) => {
         const blob = ready.get(url.replace(/&amp;/g, '&'))
         return blob ? `${attr}="${blob}"` : all
@@ -1098,7 +1172,7 @@ type Bag = Record<PropertyKey, any>
       }
       if (el instanceof HTMLIFrameElement && (name === 'src' || name === 'srcdoc')) {
         remember(el, name, value)
-        if (name === 'src' && isCruftUrl(absolute(value))) return true
+        if (name === 'src' && cruftUrl(absolute(value))) return true
         setNow(el, `data-cb-${name}`, name === 'src' ? absolute(value) : value)
         embed(el)
         return true
@@ -1427,7 +1501,7 @@ type Bag = Record<PropertyKey, any>
             if (raw !== null && raw !== start.boot && !embedded.has(el)) setNow(el, `data-cb-${name}`, name === 'src' ? absolute(raw) : raw)
           }
           const src = apply(realGet, el, ['data-cb-src']) as string | null ?? apply(realGet, el, ['src']) as string | null
-          if (!embedded.has(el) && !(src && isCruftUrl(absolute(src)))) embed(el)
+          if (!embedded.has(el) && !(src && cruftUrl(absolute(src)))) embed(el)
         } else if (el instanceof HTMLLinkElement) {
           const href = apply(realGet, el, ['href']) as string | null
           if (href && isWeb(absolute(href)) && !kept(el, 'href')) bring(el, 'href', href)
@@ -1448,6 +1522,7 @@ type Bag = Record<PropertyKey, any>
       if (fonts.size) lookForFonts()
       for (const r of records) for (const node of r.addedNodes) adopt(node)
       unlockWall()
+      scheduleLook()
     })
 
     // ---- Anchors ----
@@ -2014,6 +2089,14 @@ type Bag = Record<PropertyKey, any>
         post({ t: 'finished' })
       }
       else if (data.t === 'ping') post({ t: 'pong' })
+      else if (data.t === 'hide') {
+        const selector = String(data.selector ?? '').trim()
+        if (selector && selector.length <= 200 && !/[{}<>]/.test(selector)) {
+          extraHides.add(selector)
+          applyHides()
+          look()
+        }
+      }
       else if (data.t === 'draft' && data.op.kind === 'drag') {
         replaying = true
         try { within(data.op.opId, false, () => follow(data.op, false, data.op.from)) } finally { replaying = false }
@@ -2150,6 +2233,9 @@ type Bag = Record<PropertyKey, any>
     unlockWall()
     wallLock.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
     if (document.body) wallLock.observe(document.body, { attributes: true, attributeFilter: ['style', 'class'] })
+    realSetTimeout(look, 400)
+    realSetTimeout(look, 1600)
+    realSetTimeout(look, 3200)
     let title = ''
     setInterval(() => { if (document.title !== title) { title = document.title; moved() } }, 1000)
   }

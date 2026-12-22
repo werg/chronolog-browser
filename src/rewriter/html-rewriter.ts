@@ -34,10 +34,14 @@ export interface RewriteHtmlOptions {
    * The page runtime leaves this unset, so Babel stays out of the browser bundle.
    */
   unminify?: (code: string) => string
+  /** The shared document, when it differs from the address relative URLs resolve against. */
+  pageUrl?: string
 }
 
 interface Context {
   baseUrl: string
+  /** The document being shared, so a site keeps its own scripts. */
+  pageUrl: string
   needs: HtmlNeed[]
   imports: string[]
   importMap: Record<string, string>
@@ -295,20 +299,20 @@ const scriptType = (tag: Tag): 'script' | 'module' | null => {
 
 /** Scripts, frames and pixels that are not the page's own UX. */
 function cruftElement(html: string, tag: Tag, context: Context): boolean {
-  const { baseUrl } = context
+  const { baseUrl, pageUrl } = context
   if (tag.name === 'script') {
     if (tag.attrs.some(a => a.name === 'nomodule')) return true
     const src = attrValue(tag, 'src')
-    if (src !== null) return isCruftUrl(absoluteUrl(src, baseUrl))
+    if (src !== null) return isCruftUrl(absoluteUrl(src, baseUrl), pageUrl)
     const gdprSrc = attrValue(tag, 'data-gdpr-src') ?? attrValue(tag, 'data-gdpr-no-consent-src')
     const purposes = attrValue(tag, 'data-gdpr-purposes') ?? ''
     if (gdprSrc !== null || tag.attrs.some(a => a.name === 'data-gdpr-inline' || a.name === 'data-gdpr-purposes')) {
       // Social embeds can wait on consent; ads, analytics and surveys cannot.
-      if (/\bmediaPlatforms\b/i.test(purposes)) return gdprSrc !== null && isCruftUrl(absoluteUrl(gdprSrc, baseUrl))
+      if (/\bmediaPlatforms\b/i.test(purposes)) return gdprSrc !== null && isCruftUrl(absoluteUrl(gdprSrc, baseUrl), pageUrl)
       return true
     }
     if (!scriptType(tag) || !tag.body) return false
-    return isCruftInline(html.slice(tag.body.start, tag.body.end))
+    return isCruftInline(html.slice(tag.body.start, tag.body.end), pageUrl)
   }
   if (tag.name === 'noscript' && tag.body) {
     const body = html.slice(tag.body.start, tag.body.end)
@@ -316,15 +320,15 @@ function cruftElement(html: string, tag: Tag, context: Context): boolean {
   }
   if (tag.name === 'iframe') {
     const src = attrValue(tag, 'src')
-    return src !== null && isCruftUrl(absoluteUrl(src, baseUrl))
+    return src !== null && isCruftUrl(absoluteUrl(src, baseUrl), pageUrl)
   }
   if (tag.name === 'img' || tag.name === 'image') {
     const src = attrValue(tag, 'src')
-    return src !== null && isCruftPixel(absoluteUrl(src, baseUrl))
+    return src !== null && isCruftPixel(absoluteUrl(src, baseUrl), pageUrl)
   }
   if (tag.name === 'link') {
     const href = attrValue(tag, 'href')
-    return href !== null && isCruftUrl(absoluteUrl(href, baseUrl))
+    return href !== null && isCruftUrl(absoluteUrl(href, baseUrl), pageUrl)
   }
   return isCruftMarkup(tag.name, name => attrValue(tag, name))
 }
@@ -424,7 +428,7 @@ function rewriteBody(tag: Tag, body: string, context: Context): string {
   return code
 }
 
-export function rewriteHtml(html: string, url: string, { embed = true, unminify }: RewriteHtmlOptions = {}): RewrittenHtml {
+export function rewriteHtml(html: string, url: string, { embed = true, unminify, pageUrl }: RewriteHtmlOptions = {}): RewrittenHtml {
   const { tags } = tokenize(html)
   let baseUrl = url
   const base = tags.find(t => t.name === 'base' && attrValue(t, 'href') !== null)
@@ -433,7 +437,7 @@ export function rewriteHtml(html: string, url: string, { embed = true, unminify 
       baseUrl = new URL(attrValue(base, 'href')!.trim(), url).href
     } catch { /* ignored, as browsers do */ }
   }
-  const context: Context = { baseUrl, needs: [], imports: [], importMap: {}, embed, unminify }
+  const context: Context = { baseUrl, pageUrl: pageUrl ?? url, needs: [], imports: [], importMap: {}, embed, unminify }
   const out: string[] = []
   let copied = 0
   let skipUntil = 0

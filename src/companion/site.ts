@@ -43,7 +43,7 @@ const DIRISH = /['"]((?:https?:\/\/[^'"]+|\/)[^'"]*\/)['"]/gi
 const MAX_PREFETCH = 40
 
 /** Script addresses a page may write later with document.write, which cannot wait for a download. */
-function writtenScripts(html: string, base: string): string[] {
+function writtenScripts(html: string, base: string, pageUrl = base): string[] {
   const dirs = new Set<string>([base])
   for (const m of html.matchAll(DIRISH)) {
     try { dirs.add(new URL(m[1], base).href) } catch { /* ignored */ }
@@ -58,7 +58,7 @@ function writtenScripts(html: string, base: string): string[] {
     }
     if (found.size >= MAX_PREFETCH) break
   }
-  return [...found].filter(url => !isCruftUrl(url)).slice(0, MAX_PREFETCH)
+  return [...found].filter(url => !isCruftUrl(url, pageUrl)).slice(0, MAX_PREFETCH)
 }
 const errorPage = (title: string, detail: string): string =>
   `<!doctype html><title>${escapeHtml(title)}</title><body style="font:16px/1.5 system-ui;max-width:34em;margin:15vh auto;padding:0 20px"><h1 style="font-size:22px">${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p>`
@@ -99,10 +99,10 @@ export class Site {
   }
 
   private async make(url: string, kind: AssetKind, from: string, bare: boolean): Promise<Asset> {
-    if ((kind === 'script' || kind === 'module') && isCruftUrl(url)) {
+    if ((kind === 'script' || kind === 'module') && isCruftUrl(url, from)) {
       return { blob: pack(Buffer.from(''), 'text/javascript'), status: 200, imports: [] }
     }
-    if (kind === 'style' && isCruftUrl(url)) {
+    if (kind === 'style' && isCruftUrl(url, from)) {
       return { blob: pack(Buffer.from(''), 'text/css'), status: 200, imports: [] }
     }
     const res = await this.fetcher.fetch({ url, method: 'GET', headers: {}, body: null, from, bare })
@@ -145,7 +145,7 @@ export class Site {
     const visit = async (name: string): Promise<void> => {
       const url = resolveBare(name, importMap)
       if (!url || found.has(url) || found.size >= MAX_MODULES) return
-      if (isCruftUrl(url)) {
+      if (isCruftUrl(url, from)) {
         found.set(url, pack(Buffer.from(''), 'text/javascript'))
         return
       }
@@ -185,7 +185,7 @@ export class Site {
     const list: Need[] = needs.map((n, i) => ({ url: n.url, hash: loaded[i]?.hash ?? null }))
     const blobs = loaded.filter(b => b !== null)
     const known = new Set(list.map(n => n.url))
-    const extra = [...new Set([...writtenScripts(html, baseUrl), ...loadedAssets.flatMap(a => a.workerScripts ?? [])])].filter(script => !known.has(script))
+    const extra = [...new Set([...writtenScripts(html, baseUrl, url), ...loadedAssets.flatMap(a => a.workerScripts ?? [])])].filter(script => !known.has(script))
     for (const script of extra) known.add(script)
     await Promise.all(extra.map(async script => {
       const blob = (await this.asset(script, 'script', from, guest && this.fetcher.isClosed(script))).blob

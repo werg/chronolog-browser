@@ -109,6 +109,25 @@ export async function startSite(): Promise<TestSite> {
         return setTimeout(() => res.write('data: tick 2\n\n'), 150)
       }
       if (path === '/next') return send('text/html', page('Next', `<h1>Next page</h1><p>${req.url}</p><a id="home" href="/">Home</a>`))
+      if (path === '/leftover') return send('text/html', page('Leftover', `
+<article>
+  <h1>Core story</h1>
+  <p id="story">The page itself stays readable.</p>
+  <p id="end" style="margin-top:200vh">End of the story</p>
+</article>
+<script>
+  const gate = document.createElement('div')
+  gate.className = 'acme-gate'
+  gate.id = 'acme-gate'
+  gate.textContent = 'Publisher leftover overlay'
+  gate.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:9'
+  document.body.appendChild(gate)
+  document.documentElement.style.overflow = 'hidden'
+  document.body.style.overflow = 'hidden'
+  document.body.style.height = '100vh'
+  const block = e => { if (!(e.target instanceof Element) || !e.target.closest('#acme-gate')) e.preventDefault() }
+  document.addEventListener('wheel', block, { passive: false })
+</script>`))
       if (path === '/wall') return send('text/html', page('Wall', `
 <script>window.env={"enablePaywall":true,"disablePaywall":false,"meterPaywallOff":false,"regwallOff":false}</script>
 <article class="article" data-show-paywall="true">

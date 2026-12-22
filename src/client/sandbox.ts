@@ -28,6 +28,8 @@ export interface SandboxHandlers {
   /** The frame no longer holds the page. */
   onLost(): void
   onNotice(message: string): void
+  /** What this copy still sees on top of the page, for the hoster to hide. */
+  onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
 }
 
 type Message = { t: string } & Record<string, any>
@@ -195,6 +197,13 @@ export class Sandbox {
         return void (this.placed = null)
       case 'finished': return this.finishing?.()
       case 'notice': return this.on.onNotice(String(m.message).slice(0, 300))
+      case 'look':
+        if (doc.frame.length) return
+        return this.on.onLook?.({
+          leftovers: Array.isArray(m.leftovers) ? m.leftovers.slice(0, 8).map((item: { selector?: string; text?: string }) => ({ selector: String(item.selector ?? '').slice(0, 200), text: String(item.text ?? '').slice(0, 80) })) : [],
+          scrollLocked: Boolean(m.scrollLocked),
+          contentHidden: Boolean(m.contentHidden),
+        })
       case 'watching': return this.on.onNotice('You are watching only. Ask the person sharing for control.')
       case 'secret-refused': return this.on.onNotice('Only the person sharing can fill in passwords and card fields.')
       case 'secret':
@@ -245,6 +254,8 @@ export class Sandbox {
       if (head.copy !== this.copy) return
       const doc = this.docs.get(String(head.key).split('|')[0])
       doc?.port.postMessage({ ...head, body: body.slice().buffer })
+    } else if (head.t === 'hide') {
+      for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'hide', selector: head.selector })
     }
   }
 

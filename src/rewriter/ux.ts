@@ -7,6 +7,70 @@
 
 const hostIs = (host: string, domain: string): boolean => host === domain || host.endsWith(`.${domain}`)
 
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+  'com.au', 'net.au', 'org.au',
+  'co.jp', 'ne.jp', 'or.jp',
+  'com.br', 'net.br', 'org.br',
+  'co.nz', 'co.in', 'com.sg', 'com.hk', 'com.mx', 'co.kr', 'com.tw',
+])
+
+function registrable(hostname: string): string {
+  const h = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (!h || h === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(':')) return ''
+  const parts = h.split('.').filter(Boolean)
+  if (parts.length < 2) return ''
+  const lastTwo = parts.slice(-2).join('.')
+  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) return parts.slice(-3).join('.')
+  return lastTwo
+}
+
+function sameSite(asset: URL, pageUrl?: string): boolean {
+  if (!pageUrl) return false
+  try {
+    const page = new URL(pageUrl)
+    const a = registrable(asset.hostname)
+    const b = registrable(page.hostname)
+    return Boolean(a && b && a === b)
+  } catch {
+    return false
+  }
+}
+
+/** The site's own sign-in and subscription scripts stay when that site is the one being shared. */
+const FIRST_PARTY_KEEP = /(?:^|\/)(?:gsi\/[^/]*|swg\/[^/]*|[^/]*GoogleOneTap[^/]*)(?:$|[/?#])/i
+
+/** Boot-critical first-party SDKs the page needs even when the filename looks like flags or security. */
+function bootCritical(url: URL): boolean {
+  return /(?:^|\/)flags-[a-f0-9]+\.js$/i.test(url.pathname)
+    || /secsdk_runtime_bundler/i.test(url.pathname)
+    || /webmssdk/i.test(url.pathname)
+}
+
+/** First-party CDNs a payments site still needs when that site itself is shared. */
+function siteCdn(asset: URL, pageUrl?: string): boolean {
+  if (!pageUrl) return false
+  try {
+    const page = registrable(new URL(pageUrl).hostname)
+    if (page === 'stripe.com' && hostIs(asset.hostname, 'stripe.network')) return true
+    if (page === 'paypal.com' && hostIs(asset.hostname, 'paypalobjects.com')) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+/** Stripe and PayPal pages still need their own checkout bootstraps. */
+function ownPayments(pageUrl?: string): boolean {
+  if (!pageUrl) return false
+  try {
+    const page = registrable(new URL(pageUrl).hostname)
+    return page === 'stripe.com' || page === 'paypal.com'
+  } catch {
+    return false
+  }
+}
+
 /** Scripts a map, a player or a visible embed still needs. */
 const KEEP_HOSTS = [
   'maps.googleapis.com', 'maps.google.com', 'maps.gstatic.com',
@@ -165,37 +229,39 @@ function cruftModules(url: URL): boolean {
 }
 
 /** True when this address is a script, frame or pixel the shared UX does not need. */
-export function isCruftUrl(raw: string): boolean {
+export function isCruftUrl(raw: string, pageUrl?: string): boolean {
   const url = parsed(raw)
   if (!url || !/^https?:$/i.test(url.protocol)) return false
-  if (kept(url)) return false
-  if (DROP_HOSTS.some(d => hostIs(url.hostname, d))) return true
+  if (kept(url) || bootCritical(url) || siteCdn(url, pageUrl)) return false
+  const own = sameSite(url, pageUrl)
+  if (!own && DROP_HOSTS.some(d => hostIs(url.hostname, d))) return true
   if (/^cmp\./i.test(url.hostname)) return true
   if (/(?:^|\.)cnn\.com$/i.test(url.hostname) && /zion/i.test(url.pathname + url.hostname)) return true
   if (hostIs(url.hostname, 'mozilla.org') && /\/media\/js\/(?:gtm-snippet|sentry|data)\./i.test(url.pathname)) return true
   if (hostIs(url.hostname, 'airbnb.com') && /\/tags\.js$/i.test(url.pathname)) return true
   if (cruftModules(url)) return true
+  if (own && FIRST_PARTY_KEEP.test(url.pathname)) return false
   return DROP_ACCESS.test(url.pathname) || DROP_DIR.test(url.pathname) || DROP_PATH.test(url.pathname)
 }
 
-export function isCruftPixel(raw: string): boolean {
-  return isCruftUrl(raw) || DROP_PIXEL.test(raw)
+export function isCruftPixel(raw: string, pageUrl?: string): boolean {
+  return isCruftUrl(raw, pageUrl) || DROP_PIXEL.test(raw)
 }
 
-function loadsOnlyCruft(code: string): boolean {
+function loadsOnlyCruft(code: string, pageUrl?: string): boolean {
   const urls = [...code.matchAll(URL_IN_CODE)].map(m => m[0].replace(/[.,;]+$/, ''))
-  return urls.length > 0 && urls.every(url => isCruftUrl(url) || isCruftPixel(url))
+  return urls.length > 0 && urls.every(url => isCruftUrl(url, pageUrl) || isCruftPixel(url, pageUrl))
 }
 
-export function isCruftInline(code: string): boolean {
+export function isCruftInline(code: string, pageUrl?: string): boolean {
   const text = code.trim()
   if (!text) return false
-  if (loadsOnlyCruft(text)) return true
+  if (loadsOnlyCruft(text, pageUrl)) return true
   if (text.length > 3000) return false
   // A consent waiter can also touch storage; the share still does not need that bootstrap.
   if (/(?:getSdkDidomi|didomiOnReady|sdk\.privacy-center\.org)/i.test(text)) return true
   if (INLINE_APP.test(text)) return false
-  return INLINE_TRACKER.test(text) || INLINE_CONSENT.test(text) || INLINE_SHARE.test(text)
+  return INLINE_TRACKER.test(text) || INLINE_CONSENT.test(text) || (!ownPayments(pageUrl) && INLINE_SHARE.test(text))
 }
 
 function wallMarkup(name: string, attr: (name: string) => string | null): boolean {

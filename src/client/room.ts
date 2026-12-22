@@ -39,6 +39,8 @@ export interface RoomHandlers {
   onPersonal(sites: PersonalSite[]): void
   /** `room.solo` or `room.behind` changed. */
   onMode(): void
+  /** Leftover overlays on the hoster's copy. */
+  onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
 }
 export interface PersonalSite { site: string; /** The others' copies may read there by themselves. */ open: boolean }
 interface Page { sandbox: Sandbox; head: PageHead; html: string; seq: number }
@@ -386,6 +388,9 @@ export class Room {
 
   decide(id: string, decision: ApprovalDecision): void { this.host?.send({ t: 'decide', id, decision }) }
 
+  /** Hide a leftover overlay on every copy. Only the hoster may do this. */
+  hide(selector: string): void { if (this.isHost) this.host?.send({ t: 'hide', selector }) }
+
   // ---- Frames ----
 
   private async hear(frame: Frame): Promise<void> {
@@ -572,6 +577,7 @@ export class Room {
         this.catchUpNow()
       },
       onNotice: message => this.on.onNotice(message),
+      onLook: look => { if (this.host && sandbox === this.shown?.sandbox) this.on.onLook?.(look) },
     })
     sandbox.allow(this.mayAct(), Boolean(this.host))
     const page: Page = { sandbox, head, html, seq: 0 }
