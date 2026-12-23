@@ -4,16 +4,21 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { openLogin } from '../src/companion/login.js'
+import { BROWSERS, type BrowserName } from '../src/companion/browser.js'
 import { NetworkGuard, share } from '../src/companion/share.js'
 
 const USAGE = `Usage: chronolog-browser share <url>
 
 Then open the shared browser in your call or Desktop on this computer and enter the code.
 
+The browser that loads the site
+  --browser <name>                   chrome, chromium, firefox or safari (Playwright's WebKit, which is
+                                     Safari's engine). Without it: the first of these that is installed
+  --headless                         Without a window. Some sites turn such browsers away
+
 Your sign-ins (the page starts signed out unless you name a site)
   --allow-creds <origin[=mode],...>  Use your login there. Mode: read-only, or interactive (default)
-  --profile [dir]                    Sign in in a window opened for this; kept between runs
+  --profile [dir]                    Sign in in the window that opens; kept between runs
   --cdp <url|auto>                   Or use a running Chrome that has remote debugging on
 
 Permission
@@ -33,7 +38,7 @@ async function main(): Promise<void> {
   // `--profile` and `--cdp` may stand alone.
   const args = process.argv.slice(2).flatMap((a, i, all) => {
     const bare = !all[i + 1] || all[i + 1].startsWith('--')
-    return a === '--profile' && bare ? [`--profile=${join(homedir(), '.chronolog-browser/profile')}`] : a === '--cdp' && bare ? ['--cdp=auto'] : [a]
+    return a === '--profile' && bare ? ['--profile=own'] : a === '--cdp' && bare ? ['--cdp=auto'] : [a]
   })
   let parsed
   try {
@@ -42,6 +47,7 @@ async function main(): Promise<void> {
       options: {
         'allow-creds': { type: 'string' }, 'no-write-approval': { type: 'boolean' }, 'allow-private-net': { type: 'boolean' },
         profile: { type: 'string' }, cdp: { type: 'string' }, port: { type: 'string', default: '4174' },
+        browser: { type: 'string' }, headless: { type: 'boolean' },
         readable: { type: 'boolean' }, fast: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       },
     })
@@ -66,26 +72,27 @@ async function main(): Promise<void> {
     if (mode !== 'read-only' && mode !== 'interactive') throw new UsageError('--allow-creds: the mode is read-only or interactive')
     loginOrigins.set(at.origin, mode)
   }
+  const name = opt.browser as BrowserName | undefined
+  if (name && !BROWSERS.includes(name)) throw new UsageError(`--browser is one of ${BROWSERS.join(', ')}`)
+  if (opt.cdp && (name || opt.profile || opt.headless)) throw new UsageError('--cdp uses the Chrome that is running. Leave out --browser, --profile and --headless')
   const lends = opt.profile || opt.cdp
   if (loginOrigins.size && !lends) throw new UsageError('--allow-creds needs --profile or --cdp, the browser you are signed in with')
   if (lends && !loginOrigins.size) throw new UsageError('Name the sites whose sign-in may be used with --allow-creds')
-  const login = lends ? await openLogin({ profile: opt.profile ?? null, cdp: opt.cdp ?? null, url: [...loginOrigins.keys()][0] }) : null
 
   if (opt.readable && opt.fast) throw new UsageError('Use either --readable or --fast')
-  const shared = await share({ url, port, guard, login, loginOrigins, ask: !opt['no-write-approval'], readable: Boolean(opt.readable), keepIn: join(homedir(), '.chronolog-browser/kept.json') })
+  const shared = await share({ url, port, guard, loginOrigins, browser: { name, profile: opt.profile, cdp: opt.cdp, headless: opt.headless }, ask: !opt['no-write-approval'], readable: Boolean(opt.readable), keepIn: join(homedir(), '.chronolog-browser/kept.json') })
   let stopping = false
   const stop = async (): Promise<void> => {
     if (stopping) process.exit(0) // a second Ctrl+C does not wait
     stopping = true
     await shared.close()
-    await login?.close()
     process.exit(0)
   }
   shared.on('status', (message: string) => console.log(message))
   shared.on('stopped', () => void stop())
   process.on('SIGINT', () => void stop())
   process.on('SIGTERM', () => void stop())
-  if (login && opt.profile) console.log(`Sign in in the window that opened, if you are not signed in there yet. Nobody else sees that window.\n`)
+  console.log(`The site loads in ${shared.browser} on this computer.${opt.profile && !opt.headless ? ' Sign in in the window that opened, if you are not signed in there yet. Nobody else sees that window.' : ''}\n`)
   console.log(`Code: ${shared.code.slice(0, 4)} ${shared.code.slice(4)}${port === 4174 ? '' : `   Port: ${shared.port}`}
 
 Open the shared browser in your call or Desktop on this computer and enter it there.`)

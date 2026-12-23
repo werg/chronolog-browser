@@ -44,6 +44,41 @@ function subjectOf(url: string, body: Uint8Array | undefined): string {
   } catch { return '' }
 }
 
+/** Which of `others` was most likely sent for the same reason. Ids and times in them differ between copies. */
+export function nearest(sent: string, others: string[]): number {
+  const partsOf = (text: string): Set<string> => new Set(text.split(/[&,;{}[\]"\s]+/).filter(Boolean))
+  const mine = partsOf(sent)
+  let best = -1
+  let most = -1
+  for (const [i, other] of others.entries()) {
+    if (other === sent) return i
+    const theirs = partsOf(other)
+    const same = [...theirs].filter(p => mine.has(p)).length / Math.max(1, mine.size, theirs.size)
+    if (same > most) [best, most] = [i, same]
+  }
+  return best
+}
+
+/** What a copy asked for, and the size of the window it did that in. */
+export interface Asked { text: string; view: number[] }
+
+const NUMBER = /\d+(?:\.\d+)?/g
+/** Whether two copies ask for the same, and only the size of their windows or the moment differs, which many sites put into the address. */
+export function sameButWindow(a: Asked, b: Asked): boolean {
+  if (a.text.replace(NUMBER, '#') !== b.text.replace(NUMBER, '#')) return false
+  const [one, two] = [a, b].map(q => q.text.match(NUMBER) ?? [])
+  const sizes = a.view.map((size, i) => [size, b.view[i]])
+  const told = sizes.some(([m, n]) => one.some((x, i) => Number(x) === m && Number(two[i]) === n))
+  return one.every((x, i) => {
+    const y = two[i]
+    if (x === y) return true
+    const [m, n] = [Number(x), Number(y)]
+    if (/^\d{13}$/.test(x) && /^\d{13}$/.test(y)) return Math.abs(m - n) < 60_000
+    // A part of the window, as what a side bar leaves of it; or something worked out from its size, as how much of a map fits.
+    return told && (sizes.some(([w, v]) => w - m === v - n && w >= m && w - m <= 200) || (/\.\d{3}/.test(x) && /\.\d{3}/.test(y)))
+  })
+}
+
 export interface Question { /** The same question again is another turn of this. */ key: string; /** Where its body was left out. */ loose: string; writes: boolean }
 
 /** What a copy asks for. Submissions are told apart by the action behind them: their bodies differ between copies, and may hold secrets. */

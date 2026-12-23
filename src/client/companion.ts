@@ -6,7 +6,7 @@ import type { PeerChannel } from './peers.js'
 
 const PROTOCOL = 'chronolog-browser.v2'
 /** What a member's tab may send on to the companion. Taking everyone elsewhere and submitting also need a controller's seat. */
-const ALLOWED = new Set(['hello', 'asset', 'fetch', 'document', 'cookie', 'ws-open', 'ws-send', 'ws-close', 'open', 'alone', 'hide'])
+const ALLOWED = new Set(['hello', 'asset', 'fetch', 'document', 'cookie', 'ws-open', 'ws-send', 'ws-close', 'open', 'alone', 'hide', 'got', 'need'])
 const NEEDS_SEAT = (head: Head): boolean => (head.t === 'open' && !head.alone) || head.t === 'cookie' || head.t === 'hide' || (head.t === 'fetch' && !/^(?:GET|HEAD)$/i.test(String(head.method)))
   || (head.t === 'ws-send' && Boolean(head.op))
 

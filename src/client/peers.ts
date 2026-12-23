@@ -34,7 +34,7 @@ export interface PeerStream {
 const FULL_BYTES = 1024 * 1024
 /** What a tab may ask while its answers wait: past this, it is cut off. */
 const MAX_WAITING_BYTES = 256 * 1024 * 1024
-const BULK = new Set(['blob', 'page', 'reply', 'part'])
+const BULK = new Set(['blob', 'offer', 'drop', 'page', 'reply', 'part'])
 
 /** Both streams to one tab, as one ordered-per-stream frame channel. */
 export class PeerChannel {

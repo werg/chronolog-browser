@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { createRequire } from 'node:module'
 import { parentPort } from 'node:worker_threads'
+import { changesOf } from '../shared/changes.js'
 import { rewriteJsDetailed, type RewriteJsOptions } from './js-rewriter.js'
 
 export interface RewriteJob {
@@ -8,6 +9,7 @@ export interface RewriteJob {
   code: string
   options: RewriteJsOptions
   unminify?: boolean
+  changes?: boolean
 }
 
 let unminifyJs: ((code: string) => string) | null = null
@@ -18,10 +20,11 @@ function readable(code: string): string {
   return unminifyJs(code)
 }
 
-parentPort?.on('message', ({ id, code, options, unminify }: RewriteJob) => {
+parentPort?.on('message', ({ id, code, options, unminify, changes }: RewriteJob) => {
   let prepared = code
   if (unminify) {
     try { prepared = readable(code) } catch { prepared = code }
   }
-  parentPort!.postMessage({ id, result: rewriteJsDetailed(prepared, options) })
+  const result = rewriteJsDetailed(prepared, options)
+  parentPort!.postMessage({ id, result: changes ? { ...result, changes: changesOf(code, result.code) } : result })
 })

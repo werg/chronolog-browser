@@ -26,4 +26,6 @@ test('rewritten scripts the page produces itself', { timeout: 60_000 }, async (t
   await both('#blob', '/dyn')
   await both('#blobsrc', '/dyn')
   await both('#tick', 'tick 2')
+  await both('#self', 'p1,1')
+  await both('#added', 'lazy')
 })

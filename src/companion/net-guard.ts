@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
-// SSRF guard for everything the hoster fetches on behalf of peers.
+// SSRF guard for everything the hoster's browser loads on behalf of peers.
 //
 // Addresses are checked twice: IP literals before a request starts, and every resolved
 // address inside the socket's own DNS lookup. The connection uses exactly the addresses
 // that were checked, so a hostname cannot be re-pointed (DNS rebinding) in between.
 import dns, { type LookupAddress } from 'node:dns'
-import http, { type IncomingMessage } from 'node:http'
-import https from 'node:https'
-import { BlockList, isIP, type LookupFunction } from 'node:net'
-import { Readable } from 'node:stream'
-import zlib from 'node:zlib'
+import { BlockList, connect, isIP, type LookupFunction, type Socket } from 'node:net'
 
 export type BlockReason = 'invalid_url' | 'scheme_not_allowed' | 'private_address' | 'denied_origin' | 'credentials_in_url'
 
@@ -113,6 +109,7 @@ export class NetworkGuard {
   private privateAllowed(u: URL): boolean {
     return this.allowPrivate || this.allowOrigins.has(httpOrigin(u))
   }
+  allowsPrivate(url: string): boolean { return this.privateAllowed(new URL(url)) }
 
   /** Synchronous checks: scheme, denied origins, embedded credentials, IP literals and localhost names. */
   checkUrl(raw: string | URL, { websocket = false }: { websocket?: boolean } = {}): URL {
@@ -176,54 +173,19 @@ export class NetworkGuard {
     }) as unknown as LookupFunction
   }
 
-  /** A fetch-compatible transport that never follows redirects and connects only to checked addresses. */
-  readonly fetch: typeof fetch = async (input, init = {}) => {
-    const u = this.checkUrl(input instanceof Request ? input.url : input)
-    const headers: Record<string, string> = {}
-    new Headers(init.headers).forEach((v, k) => { headers[k] = v })
-    headers['accept-encoding'] = 'gzip, deflate, br'
-    const body = init.body == null ? null : typeof init.body === 'string' ? Buffer.from(init.body) : Buffer.from(init.body as Uint8Array)
-    if (body) headers['content-length'] = String(body.byteLength)
-
-    const res = await new Promise<IncomingMessage>((resolve, reject) => {
-      const req = (u.protocol === 'https:' ? https : http).request(u, {
-        method: init.method ?? 'GET',
-        headers,
-        lookup: this.lookupFor(u),
-        signal: init.signal ?? undefined,
-      }, resolve)
-      req.on('error', reject)
-      req.end(body ?? undefined)
+  /** A connection for a proxy, which does not know whether a page or a socket asked for it. */
+  async connect(host: string, port: number): Promise<Socket> {
+    const targets = ['http', 'https'].map(scheme => `${scheme}://${host}:${port}`).filter(t => URL.canParse(t)).map(t => new URL(t))
+    if (!targets.length) this.refuse('invalid_url', `${host}:${port}`)
+    if (targets.some(t => this.denyOrigins.has(httpOrigin(t)))) this.refuse('denied_origin', host)
+    const target = targets.find(t => this.privateAllowed(t)) ?? targets[0]
+    this.checkUrl(target)
+    const name = target.hostname.replace(/^\[|\]$/g, '')
+    return new Promise((resolve, reject) => {
+      const socket = connect({ host: name, port, lookup: this.lookupFor(target), timeout: 20_000 })
+      socket.once('connect', () => { socket.setTimeout(0); socket.setNoDelay(true); socket.off('error', reject); resolve(socket) })
+      socket.once('timeout', () => socket.destroy(new Error('The site did not answer')))
+      socket.once('error', reject)
     })
-
-    const outHeaders = new Headers()
-    for (let i = 0; i < res.rawHeaders.length; i += 2) {
-      try { outHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1]) } catch { /* invalid upstream header */ }
-    }
-    const status = res.statusCode ?? 502
-    if (status === 204 || status === 205 || status === 304 || init.method === 'HEAD') {
-      res.resume()
-      return new Response(null, { status, headers: outHeaders })
-    }
-    let stream: Readable = res
-    for (const enc of (outHeaders.get('content-encoding') ?? '').split(',').map(s => s.trim().toLowerCase()).reverse()) {
-      const decoder = enc === 'gzip' || enc === 'x-gzip' ? zlib.createGunzip()
-        : enc === 'br' ? zlib.createBrotliDecompress()
-          : enc === 'deflate' ? zlib.createInflate() : null
-      if (!decoder) continue
-      const source = stream
-      source.on('error', err => decoder.destroy(err))
-      decoder.on('close', () => source.destroy())
-      stream = source.pipe(decoder)
-    }
-    return new Response(Readable.toWeb(stream) as unknown as ReadableStream, { status, headers: outHeaders })
   }
-}
-
-/** Failures that prove the request never reached the destination, so a write may be retried. */
-export function failedBeforeDispatch(err: unknown): boolean {
-  const code = (err as { code?: string } | null)?.code
-  return ['CB_BLOCKED_DESTINATION', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH',
-    'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
-    'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED'].includes(code ?? '')
 }

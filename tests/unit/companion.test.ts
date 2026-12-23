@@ -9,22 +9,26 @@ import { Bridge, BRIDGE_PROTOCOL } from '../../src/companion/bridge.js'
 import { Companion } from '../../src/companion/companion.js'
 import { NetworkGuard } from '../../src/companion/net-guard.js'
 import { decodeFrame, encodeFrame, joiner, packets, type Frame, type Head } from '../../src/shared/wire.js'
+import { applyChanges, type Changes } from '../../src/shared/changes.js'
+import { siteBrowser } from '../browser.js'
 import type { PageHead } from '../../src/types.js'
 
 const NONE = new Uint8Array(0)
 
-async function start(t: TestContext, handler: http.RequestListener, show = true): Promise<{ site: string; c: Companion; say(peer: string, head: Head, body?: Uint8Array): Promise<void>; next(peer: string, type: string): Promise<Frame>; page: PageHead }> {
+async function start(t: TestContext, handler: http.RequestListener, show = true): Promise<{ site: string; c: Companion; say(peer: string, head: Head, body?: Uint8Array): Promise<void>; next(peer: string, ...types: string[]): Promise<Frame>; page: PageHead }> {
   const server = http.createServer(handler)
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const c = new Companion({ url: site, guard: new NetworkGuard({ allowPrivate: true }), ask: false })
-  t.after(async () => { await c.close(); server.closeAllConnections(); server.close() })
+  const guard = new NetworkGuard({ allowPrivate: true })
+  const browser = siteBrowser(guard)
+  const c = new Companion({ url: site, guard, browser, ask: false })
+  t.after(async () => { await c.close(); await browser.close(); server.closeAllConnections(); server.close() })
   const got: Frame[] = []
   const waiting: Array<() => void> = []
   c.on('frame', (b: Uint8Array) => { got.push(decodeFrame(b)); for (const go of waiting.splice(0)) go() })
-  const next = async (peer: string, type: string): Promise<Frame> => {
+  const next = async (peer: string, ...types: string[]): Promise<Frame> => {
     for (;;) {
-      const i = got.findIndex(f => f.head.peer === peer && f.head.t === type)
+      const i = got.findIndex(f => f.head.peer === peer && types.includes(f.head.t))
       if (i !== -1) return got.splice(i, 1)[0]
       await new Promise<void>(r => { waiting.push(r) })
     }
@@ -86,11 +90,19 @@ test('a submission goes out once, from the copy of the person who made it', asyn
 
 test('where the hoster is signed in, a member gets only what the hoster\'s copy asked for', async t => {
   const seen: string[] = []
-  const { site, say, next, page } = await start(t, (req, res) => { seen.push(`${req.url} ${req.headers.cookie ?? ''}`); res.setHeader('set-cookie', 'sid=1234567890; HttpOnly').end('<p>hi') })
+  const { site, say, next, page } = await start(t, (req, res) => {
+    seen.push(`${req.url} ${req.headers.cookie ?? ''}`)
+    // Everyone gets a cookie of their own. The hoster's is the first.
+    res.setHeader('set-cookie', `sid=visitor-${seen.length}; HttpOnly`).end('<p>hi')
+  })
   await say('m1', { t: 'hello' })
   await say('', { t: 'signed-in', url: site })
   await say('m1', { t: 'asset', id: 1, page: page.id, url: `${site}/private.png`, kind: 'raw', from: site })
-  assert.ok(seen.includes('/private.png '), 'downloaded without the hoster\'s cookies')
+  // Firefox looks for an icon first, and gets a cookie with it.
+  const asked = seen.find(s => s.startsWith('/private.png'))!
+  assert.ok(asked && !/visitor-1$/.test(asked) && !page.cookies.length, `downloaded without the hoster's cookies: ${seen.join(', ')}`)
+  await say('', { t: 'asset', id: 9, page: page.id, url: `${site}/own.png`, kind: 'raw', from: site })
+  assert.match(seen.find(s => s.startsWith('/own.png'))!, /visitor-\d+$/, 'and with them for the hoster')
   const mail = { t: 'fetch', id: 2, page: page.id, url: `${site}/mail`, from: site, n: -1 }
   const waiting = say('m1', mail)
   await new Promise(r => setTimeout(r, 50))
@@ -265,4 +277,98 @@ test('while the hoster gets the page ready, a member gets nothing of it, whateve
   assert.equal(hits, 0)
   await say('', { t: 'prepare', on: false })
   assert.equal(((await next('m1', 'page')).head.page as PageHead).id, page.id, 'then it is the very same page')
+})
+
+test('what members can load from the site by themselves they do, unless the hoster does not want that', { timeout: 30_000 }, async t => {
+  const script = Array.from({ length: 1_500 }, (_, i) => `function f${i}(a) { return a > ${Math.sin(i)} ? window.location.href : ${Math.cos(i)} }`).join('\n')
+  const { site, say, next, page } = await start(t, (req, res) => {
+    const path = req.url!
+    if (path === '/moved.jpg') return res.writeHead(302, { location: '/open-there.jpg' }).end()
+    if (!/\.(?:jpg|js|woff2)/.test(path)) return res.end('<p>hi')
+    res.writeHead(200, { 'content-type': path.endsWith('.js') ? 'text/javascript' : path.endsWith('.woff2') ? 'font/woff2' : 'image/jpeg', ...(path.startsWith('/open') ? { 'access-control-allow-origin': '*' } : {}) })
+    res.end(path.endsWith('.js') ? script : path.repeat(2_000))
+  })
+  let id = 0
+  const get = async (peer: string, path: string, kind = 'raw'): Promise<Frame> => {
+    await say(peer, { t: 'asset', id: ++id, page: page.id, url: site + path, kind, from: site })
+    const { hash } = (await next(peer, 'reply')).head
+    const got = await next(peer, 'offer', 'blob')
+    assert.equal(got.head.hash, hash)
+    return got
+  }
+  const how = async (peer: string, path: string): Promise<string> => (await get(peer, path)).head.t
+  for (const m of ['m1', 'm2', 'm3', 'm4']) await say(m, { t: 'hello' })
+  await say('m1', { t: 'direct', on: false })
+  assert.equal(await how('m1', '/open1.jpg'), 'offer', 'not for a member to decide')
+  await say('', { t: 'direct', on: false })
+  assert.equal(await how('m1', '/open2.jpg'), 'blob', 'the hoster does not want it')
+  await say('', { t: 'direct', on: true })
+
+  // The site says that anyone may have it.
+  assert.equal(await how('', '/open1.jpg'), 'blob')
+  const offer = await get('m2', '/open1.jpg')
+  assert.deepEqual([offer.head.url, offer.head.size, offer.head.changed, offer.body.length], [`${site}/open1.jpg`, 20_000, false, 0])
+  assert.equal((await get('m2', '/moved.jpg')).head.url, `${site}/open-there.jpg`, 'led there')
+
+  // Of a script only the changes go out.
+  const changed = await get('m2', '/open.js', 'script')
+  const whole = await get('', '/open.js', 'script')
+  assert.equal(changed.head.t, 'offer')
+  assert.ok(changed.body.length < whole.body.length / 2, `${changed.body.length} of ${whole.body.length}`)
+  assert.equal(applyChanges(script, JSON.parse(gunzipSync(changed.body).toString()) as Changes), body(whole))
+
+  // It cannot get them after all: they come from here, and after a few no longer have to be asked for.
+  const bad: Frame[] = []
+  for (const n of [3, 4, 5]) bad.push(await get('m1', `/open${n}.jpg`))
+  for (const { head } of bad) {
+    assert.equal(head.t, 'offer')
+    await say('m1', { t: 'need', hash: head.hash })
+    assert.equal((await next('m1', 'blob')).head.hash, head.hash)
+  }
+  assert.equal(await how('m1', '/open6.jpg'), 'blob')
+
+  // The site says nothing: the first that comes back tells.
+  const trial = await get('m3', '/a.jpg')
+  assert.equal(trial.head.t, 'offer')
+  assert.equal(await how('m3', '/b.jpg'), 'offer', 'pages ask for many at once')
+  await say('m3', { t: 'got', hash: trial.head.hash })
+  const single = await get('m3', '/c.jpg')
+  assert.equal(single.head.t, 'offer')
+  await say('m3', { t: 'need', hash: single.head.hash })
+  await next('m3', 'blob')
+  assert.equal(await how('m3', '/d.jpg'), 'offer', 'one that differs says nothing about the rest')
+  const differs = await get('m2', '/a.jpg')
+  await say('m2', { t: 'need', hash: differs.head.hash, read: true })
+  await next('m2', 'blob')
+  assert.equal(await how('m2', '/b.jpg'), 'offer', 'it may read there, only that one was different')
+  const other = await get('m4', '/a.jpg')
+  assert.equal(await how('m4', '/a.woff2'), 'offer', 'another kind of file is another matter')
+  await say('m4', { t: 'need', hash: other.head.hash })
+  await next('m4', 'blob')
+  assert.equal(await how('m4', '/b.jpg'), 'blob')
+  assert.equal(await how('m4', '/open1.jpg'), 'offer', 'this one the site did mark')
+
+  // Where the hoster is signed in, everything comes from here.
+  await say('', { t: 'signed-in', url: site })
+  await say('', { t: 'lend', site: '127.0.0.1', open: true })
+  assert.equal(await how('m3', '/open9.jpg'), 'blob')
+})
+
+test('a file that scripts load goes to each tab once, and tabs are told what to forget', { timeout: 20_000 }, async t => {
+  const { site, say, next, page } = await start(t, (req, res) => { if (req.url === '/') res.end('<p>hi'); else res.setHeader('content-type', 'video/mp4').end('x'.repeat(9_000)) })
+  await say('', { t: 'direct', on: false })
+  await say('m1', { t: 'hello', has: [['old', 100_000_000], ['older', 40_000_000]] })
+  const ask = { t: 'fetch', page: page.id, url: `${site}/film`, from: site, n: -1 }
+  await say('', { ...ask, id: 1 })
+  await say('m1', { ...ask, id: 1 })
+  const blob = await next('m1', 'blob')
+  assert.equal(blob.body.length, 9_000)
+  assert.deepEqual((await next('m1', 'drop')).head.hashes, ['old'])
+  const first = await next('m1', 'reply')
+  assert.deepEqual([first.head.file, first.body.length], [blob.head.hash, 0])
+  let more = false
+  void next('m1', 'blob').then(() => { more = true })
+  await say('m1', { ...ask, id: 2 })
+  assert.equal((await next('m1', 'reply')).head.file, blob.head.hash)
+  assert.equal(more, false)
 })

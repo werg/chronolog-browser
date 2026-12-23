@@ -4,11 +4,13 @@
 import { alike, settled } from '../shared/alike.js'
 import { apart, zoomOf } from './address.js'
 import { HostLink } from './companion.js'
+import { loadOpen } from './direct.js'
 import { acceptChannels, openChannel, type PeerChannel, type PeerLinks } from './peers.js'
 import { LiveLedger, type Signals } from './ledger.js'
 import { Recorder, type ContentStore } from './recorder.js'
 import { Recording, type History } from './recording.js'
-import { Downloads, Sandbox, unpack, type Here, type Spot } from './sandbox.js'
+import { unpack } from './unpack.js'
+import { Downloads, Sandbox, type Here, type Spot } from './sandbox.js'
 import type { Approval, ApprovalDecision, BrowserSummary, Cover, Hide, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
@@ -342,6 +344,7 @@ export class Room {
         clearInterval(again)
         if (this.channel === channel) this.channel = null
         this.unlogged.lost()
+        this.downloads.giveUp()
         this.setSolo(false)
         this.nobodyHere()
         wait = 500
@@ -466,6 +469,27 @@ export class Room {
   /** Whether the hoster's copy answers cookie boxes by itself, always with only what is necessary. */
   refuses = false
   setRefuse(on: boolean): void { this.host?.send({ t: 'refuse', on }) }
+
+  /** Whether the others' tabs load what is public from the site by themselves. */
+  direct = false
+  setDirect(on: boolean): void { this.host?.send({ t: 'direct', on }) }
+  private seenBySites = false
+  /** A public file: from the site, or else from the hoster after all. */
+  private async loadPublic(frame: Frame): Promise<void> {
+    const { channel } = this
+    const { head } = frame
+    const hash = String(head.hash)
+    this.downloads.expect(hash)
+    if (!this.seenBySites) {
+      this.seenBySites = true
+      this.on.onNotice('Public parts of the page come straight from the site here, so it sees your internet address.')
+    }
+    const url = head.url ?? [this.page, this.solo, this.spare].map(p => p?.sandbox.addressOf(head.of)).find(Boolean)
+    const got = await loadOpen({ ...frame, head: { ...head, url } })
+    const body = typeof got === 'boolean' ? null : got
+    if (body) this.downloads.add({ head: { t: 'blob', hash, type: head.type, gz: false }, body })
+    channel?.send(body ? { t: 'got', hash } : { t: 'need', hash, read: got })
+  }
   private allow(sandbox: Sandbox): void { sandbox.allow(this.mayAct(), Boolean(this.host), Boolean(this.host) && this.refuses) }
   /** What lies over the page, as someone would see it who comes now. */
   covers(): Promise<Cover[]> { return this.page?.sandbox.coverings() ?? Promise.resolve([]) }
@@ -526,6 +550,8 @@ export class Room {
     const { head, body } = frame
     switch (head.t) {
       case 'blob': return this.downloads.add(frame)
+      case 'offer': return this.host ? undefined : void this.loadPublic(frame)
+      case 'drop': return this.downloads.drop(head.hashes as string[])
       case 'page':
         if (!head.alone) {
           this.preparing = Boolean(head.preparing)
@@ -548,6 +574,10 @@ export class Room {
         if (!this.host) return
         this.refuses = Boolean(head.on)
         for (const p of [this.page, this.spare]) if (p) this.allow(p.sandbox)
+        return this.on.onMode()
+      case 'direct':
+        if (!this.host) return
+        this.direct = Boolean(head.on)
         return this.on.onMode()
       case 'personal': return this.on.onPersonal(this.personal = head.sites as PersonalSite[])
       case 'now': return this.host ? undefined : this.unlogged.hearNow(head)

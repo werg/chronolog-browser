@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: MIT
-// Every request the shared page makes leaves from here, on the hoster's computer. It decides whose
-// cookies go along, asks the hoster before a guest submits anything, and never lets a cookie out.
+// Every request the shared page makes comes through here on its way to the hoster's browser. It decides
+// as whom the browser asks, asks the hoster before a guest submits anything, and never lets a cookie out.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import type { Approval, ApprovalDecision, BrowserCookie } from '../types.js'
+import { NoAnswer, type Ask, type Got, type SiteBrowser, type SiteSocket, type World } from './browser.js'
 import type { NetworkGuard } from './net-guard.js'
-import { parseSetCookie } from './set-cookie.js'
 import { changesSomething } from '../shared/requests.js'
 
-export const BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
-const MAX_REDIRECTS = 10
-const MAX_RESPONSE_BYTES = 48 * 1024 * 1024
-const TIMEOUT_MS = 30_000
 const APPROVAL_MS = 60_000
 const MAX_PENDING = 32
-/** Set here or never sent: provenance and credentials are not the page's to choose. */
-const OWN_HEADERS = /^(?:host|cookie|proxy-.*|origin|referer|content-length|accept-encoding|connection|keep-alive|upgrade|transfer-encoding|te|trailer|expect|forwarded|via|x-forwarded-.*|sec-.*|user-agent)$/i
+/** The browser sets these itself. */
+const OWN_HEADERS = /^(?:host|cookie|origin|referer|content-length|user-agent|sec-.*|proxy-.*)$/i
 const HIDDEN_HEADERS = /^(?:set-cookie2?|content-encoding|content-length|transfer-encoding|connection|keep-alive|strict-transport-security|content-security-policy.*|alt-svc|report-to|nel|authorization|www-authenticate)$/i
-const TEXT_RE = /^(?:text\/|application\/(?:[\w.+-]*json|[\w.+-]*javascript|[\w.+-]*xml))|charset=/i
+/** Also what does not say what it is. */
+const TEXT_RE = /^(?:$|text\/|application\/(?:[\w.+-]*json|[\w.+-]*javascript|[\w.+-]*xml))|charset=/i
 
 export interface PageRequest {
   url: string
@@ -27,6 +24,9 @@ export interface PageRequest {
   /** Address of the document asking. */
   from: string
   navigation?: boolean
+  /** As the page's own script asked. Without them: a file that a tag names. */
+  mode?: Ask['mode']
+  credentials?: Ask['credentials']
   /** Set when a person's action caused this. */
   op?: string | null
   /** Device of that person. */
@@ -44,6 +44,15 @@ export interface SiteResponse {
   bytes: Uint8Array
   /** Server-sent events: the body goes on after this. */
   stream?: AsyncIterable<Uint8Array>
+  /** Sent, but not for the script that asked to see. */
+  opaque?: boolean
+  /** There was no answer. */
+  failed?: boolean
+  /**
+   * Whether others may get the same at `url` by themselves, without the hoster's cookies. `sure`: the site
+   * lets every page read it. `maybe`: that shows only when someone tries.
+   */
+  open?: 'sure' | 'maybe'
 }
 
 export interface PageStorage {
@@ -51,17 +60,10 @@ export interface PageStorage {
   session: Record<string, string>
 }
 
-export interface LoginBrowser {
-  cookies(url: string): Promise<BrowserCookie[]>
-  setCookies(cookies: BrowserCookie[]): Promise<void>
-  /** The hoster's own storage for this address, when that browser can read it. */
-  storage?(url: string): Promise<PageStorage>
-}
-
 export interface FetcherOptions {
   guard: NetworkGuard
-  /** The hoster's own browser, and the sites whose sign-ins it may lend. */
-  login?: LoginBrowser | null
+  browser: SiteBrowser
+  /** The sites for which the hoster's own profile is used. */
   loginOrigins?: Map<string, 'read-only' | 'interactive'>
   /** False: guests' submissions go out without asking. */
   ask?: boolean
@@ -74,13 +76,22 @@ const domainMatches = (host: string, domain: string): boolean => {
   const bare = domain.replace(/^\./, '').toLowerCase()
   return host === bare || (domain.startsWith('.') && host.endsWith(`.${bare}`))
 }
-const pathMatches = (path: string, at: string): boolean => path === at || path.startsWith(at.endsWith('/') ? at : `${at}/`)
 
 /** Roughly the registrable domain. Too wide only means more care. */
 const siteOf = (host: string): string => {
   const labels = host.split('.')
   return /^[\d.:[\]]+$/.test(host) ? host : labels.slice(labels.length > 2 && labels.at(-2)!.length <= 3 ? -3 : -2).join('.')
 }
+
+/**
+ * A page may name any address in a tag, and here it gets to see what comes. So the cookies of another
+ * site stay out of it, as far as they are not the page's own.
+ */
+/** How long a page waits to learn whether a server lets everyone read its files. */
+const ASK_MS = 1_500
+/** What a script may send along and still ask for the same as everyone. */
+const PLAIN_HEADERS = /^accept(?:-language)?$/i
+const maySee = (cookies: BrowserCookie[], from: string): boolean => cookies.every(c => domainMatches(new URL(from).hostname, c.domain))
 
 /** Emits `ask` (Approval) and `answered` (id). */
 const EMPTY_STORAGE: PageStorage = { local: {}, session: {} }
@@ -89,12 +100,13 @@ const MAX_STORAGE_VALUE = 100_000
 const MAX_STORAGE_CHARS = 1_000_000
 
 export class Fetcher extends EventEmitter {
-  private readonly jar = new Map<string, BrowserCookie>()
   private readonly localStore = new Map<string, Map<string, string>>()
   private readonly sessionStore = new Map<string, Map<string, string>>()
   private readonly seeded = new Set<string>()
   private readonly waiting = new Map<string, { approval: Approval; done(ok: boolean): void }>()
   private readonly trusted = new Set<string>()
+  /** By origin. */
+  private readonly forAll = new Map<string, Promise<boolean>>()
   /** The hoster's device: their own actions need no permission. */
   hoster = ''
 
@@ -119,7 +131,9 @@ export class Fetcher extends EventEmitter {
 
   /** Whether messages over a connection to `url` would count as the hoster's own. */
   async speaksForHoster(url: string, from: string): Promise<boolean> {
-    return this.isPersonal(url) || (await this.cookiesFor(url.replace(/^ws/i, 'http'), from, false)).some(c => c.httpOnly)
+    if (this.isPersonal(url)) return true
+    const asker = new URL(from).hostname
+    return (await this.options.browser.cookies('own', url.replace(/^ws/i, 'http'))).some(c => c.httpOnly && domainMatches(asker, c.domain))
   }
 
   isPersonal(url: string): boolean {
@@ -129,46 +143,30 @@ export class Fetcher extends EventEmitter {
 
   private lends(origin: string): 'read-only' | 'interactive' | null { return this.options.loginOrigins?.get(origin) ?? null }
 
-  private store(cookie: BrowserCookie): void {
-    const key = `${cookie.domain}|${cookie.path}|${cookie.name}`
-    if (cookie.expires !== undefined && cookie.expires * 1000 <= Date.now()) this.jar.delete(key)
-    else this.jar.set(key, cookie)
+  /** A document is opened as whoever may read it; what it asks for is asked for as the one who has it. */
+  private worldOf({ url, from, navigation, bare, guest }: Pick<PageRequest, 'url' | 'from' | 'navigation' | 'bare' | 'guest'>): World {
+    if (bare || (guest && this.isClosed(url))) return 'guest'
+    return this.lends(new URL(url.replace(/^ws/i, 'http')).origin) && (navigation || this.lends(new URL(from).origin)) ? 'personal' : 'own'
   }
+
+  /** Cookies are written in the order the page wrote them, and before it asks for more. */
+  private written: Promise<void> = Promise.resolve()
 
   /** A cookie written by the page's own script. */
   setFromScript(header: string, url: string): void {
-    const cookie = parseSetCookie(header, url)
-    if (!cookie || cookie.httpOnly || this.lends(new URL(url).origin)) return
-    const old = this.jar.get(`${cookie.domain}|${cookie.path}|${cookie.name}`)
-    if (!old?.httpOnly && this.jar.size < 3000) this.store(cookie)
-  }
-
-  /** Cookies for `url` as asked for by the page at `from`. Another site's page gets none of them. */
-  private async cookiesFor(url: string, from: string, navigation: boolean): Promise<BrowserCookie[]> {
-    const target = new URL(url)
-    const asker = navigation ? target.hostname : new URL(from).hostname
-    const all = [...this.jar.values()]
-    if (this.lends(target.origin) && this.options.login && (navigation || new URL(from).origin === target.origin)) {
-      const lent = await this.options.login.cookies(url)
-      return [...lent, ...all.filter(c => this.applies(c, target, asker) && !lent.some(l => l.name === c.name))]
-    }
-    return all.filter(c => this.applies(c, target, asker))
-  }
-
-  private applies(c: BrowserCookie, target: URL, asker: string): boolean {
-    return domainMatches(target.hostname, c.domain) && domainMatches(asker, c.domain) && pathMatches(target.pathname, c.path)
-      && (!c.secure || target.protocol === 'https:' || target.hostname === 'localhost' || target.hostname === '127.0.0.1')
-      && (c.expires === undefined || c.expires * 1000 > Date.now())
+    if (this.lends(new URL(url).origin)) return
+    this.written = this.written.then(() => this.options.browser.writeCookie('own', header, url)).catch(() => {})
   }
 
   async cookiesForScripts(url: string): Promise<string[]> {
-    return (await this.cookiesFor(url, url, true)).filter(c => !c.httpOnly).map(c => `${c.name}=${c.value}`)
+    await this.written
+    return (await this.options.browser.cookies(this.worldOf({ url, from: url, navigation: true }), url)).filter(c => !c.httpOnly).map(c => `${c.name}=${c.value}`)
   }
 
   /** Storage for a document of this origin, seeded from the hoster's browser when that site is lent. */
   async storageForScripts(url: string): Promise<PageStorage> {
     const origin = new URL(url).origin
-    await this.seedFromLogin(url, origin)
+    await this.seed(origin)
     return { local: snapshot(this.localStore.get(origin)), session: snapshot(this.sessionStore.get(origin)) }
   }
 
@@ -194,11 +192,11 @@ export class Fetcher extends EventEmitter {
     return bag
   }
 
-  private async seedFromLogin(url: string, origin: string): Promise<void> {
-    if (this.seeded.has(origin) || !this.lends(origin) || !this.options.login?.storage) return
+  private async seed(origin: string): Promise<void> {
+    if (this.seeded.has(origin) || !this.lends(origin)) return
     this.seeded.add(origin)
     try {
-      const got = await this.options.login.storage(url)
+      const got = await this.options.browser.storage('personal', origin)
       this.take(this.localStore, origin, got.local)
       this.take(this.sessionStore, origin, got.session)
     } catch { /* the shared page starts from what this share has already written */ }
@@ -253,91 +251,68 @@ export class Fetcher extends EventEmitter {
   // ---- Requests ----
 
   async fetch(request: PageRequest): Promise<SiteResponse> {
-    const { guard, login } = this.options
+    const { guard, browser } = this.options
+    const { url, from, navigation, body } = request
     try {
-      guard.checkUrl(request.url)
+      guard.checkUrl(url)
       const no = await this.refusal(request)
-      if (no) return refused(403, no, request.url)
-      let { url, method } = request
-      let body = /^(?:GET|HEAD)$/i.test(method) ? null : request.body
-      const base = new Headers({ accept: request.navigation ? 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8' : '*/*', 'accept-language': 'en-US,en;q=0.9' })
-      for (const [k, v] of Object.entries(request.headers)) {
-        // A page's own bearer token is its business; the hoster's sign-ins are only ever cookies.
-        if (!OWN_HEADERS.test(k)) try { base.set(k, v) } catch { /* not a header */ }
-      }
-      base.set('user-agent', BROWSER_UA)
-      const from = new URL(request.from)
-      for (let hop = 0; ; hop++) {
-        const target = guard.checkUrl(url)
-        const headers = new Headers(base)
-        if (body || !/^(?:GET|HEAD)$/i.test(method)) headers.set('origin', from.origin)
-        if (from.protocol.startsWith('http')) headers.set('referer', from.origin === target.origin ? from.href.split('#')[0] : `${from.origin}/`)
-        const cookies = request.bare || (request.guest && this.isClosed(url)) ? [] : await this.cookiesFor(url, request.from, Boolean(request.navigation) && !body)
-        if (cookies.length) headers.set('cookie', cookies.map(c => `${c.name}=${c.value}`).join('; '))
-        const res = await guard.fetch(url, { method, headers, body: body as Uint8Array<ArrayBuffer> | null, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) })
-        const fresh = res.headers.getSetCookie().map(c => parseSetCookie(c, url)).filter(c => c !== null)
-        if (fresh.length && (request.navigation || domainMatches(from.hostname, `.${target.hostname}`) || domainMatches(target.hostname, `.${from.hostname}`))) {
-          if (this.lends(target.origin)) await login?.setCookies(fresh).catch(() => {})
-          else for (const c of fresh) this.store(c)
-        }
-        const location = res.headers.get('location')
-        if ([301, 302, 303, 307, 308].includes(res.status) && location) {
-          await res.body?.cancel().catch(() => {})
-          if (hop >= MAX_REDIRECTS) return refused(502, 'too-many-redirects', url)
-          const next = new URL(location, url)
-          if (!next.hash) next.hash = new URL(url).hash
-          if (res.status < 307 && !/^(?:GET|HEAD)$/i.test(method)) {
-            method = 'GET'
-            body = null
-            base.delete('content-type')
-          }
-          if (next.origin !== target.origin) {
-            if (body) return refused(502, 'submission-redirected-elsewhere', url)
-            base.delete('authorization')
-          }
-          url = next.href
-          continue
-        }
-        return await this.read(res, url, cookies)
-      }
+      if (no) return refused(403, no, url)
+      await this.written
+      const method = request.method.toUpperCase()
+      const world = this.worldOf(request)
+      const before = await browser.cookies(world, url)
+      const headers = Object.fromEntries(Object.entries(request.headers).filter(([k]) => !OWN_HEADERS.test(k)))
+      const got = navigation && /^(?:GET|POST)$/.test(method)
+        ? await browser.document(world, { url, method, type: headers['content-type'] ?? '', body: method === 'GET' ? null : body, from })
+        : await browser.ask(world, {
+          url, method, headers, body: /^(?:GET|HEAD)$/.test(method) ? null : body, from,
+          ...(request.mode ? { mode: request.mode, credentials: request.credentials ?? 'same-origin' } : { mode: 'no-cors', credentials: maySee(before, from) ? 'include' : 'omit', forTag: true }),
+        })
+      if (got.opaque && request.mode) return { ...got, opaque: true }
+      const after = await browser.cookies(world, got.url)
+      const read = this.read(got, [...before, ...after])
+      // What the hoster's account shows is for the hoster to pass on.
+      if (method !== 'GET' || navigation || got.status !== 200 || got.stream || !Object.keys(headers).every(k => PLAIN_HEADERS.test(k)) || this.isPersonal(url) || this.isPersonal(got.url)) return read
+      const sure = got.forAll || (/\borigin\b/i.test(got.headers.vary ?? '') && await this.isForAll(world, got.url, from))
+      return { ...read, open: sure ? 'sure' : 'maybe' }
     } catch (err) {
-      const { code, name } = err as { code?: string; name?: string }
-      if (code === 'CB_BLOCKED_DESTINATION') return refused(403, 'private-address', request.url)
-      return refused(name === 'TimeoutError' ? 504 : 502, code === 'ENOTFOUND' ? 'no-such-site' : name === 'TimeoutError' ? 'too-slow' : 'unreachable', request.url)
+      if ((err as { code?: string }).code === 'CB_BLOCKED_DESTINATION') return refused(403, 'private-address', url)
+      const reason = err instanceof NoAnswer ? err.reason : 'unreachable'
+      return { ...refused(reason === 'private-address' ? 403 : reason === 'too-large' ? 413 : reason === 'too-slow' ? 504 : 502, reason, url), failed: true }
     }
   }
 
-  private async read(res: Response, url: string, cookies: BrowserCookie[]): Promise<SiteResponse> {
-    const secrets = cookies.filter(c => c.httpOnly && c.value.length >= 8).map(c => c.value)
+  /** Some servers only say that anyone may read their files when a page of another site asks. Once per server is enough. */
+  private isForAll(world: World, url: string, from: string): Promise<boolean> {
+    const { origin } = new URL(url)
+    let known = this.forAll.get(origin)
+    if (!known) {
+      const asked = this.options.browser.ask(world, { url, method: 'HEAD', headers: {}, body: null, from, mode: 'cors', credentials: 'omit' }).then(got => got.forAll === true, () => false)
+      this.forAll.set(origin, known = Promise.race([asked, new Promise<boolean>(r => setTimeout(r, ASK_MS, false).unref())]))
+    }
+    return known
+  }
+
+  private read({ status, headers: sent, url, bytes, stream }: Got, cookies: BrowserCookie[]): SiteResponse {
+    const secrets = [...new Set(cookies.filter(c => c.httpOnly && c.value.length >= 8).map(c => c.value))]
     const clean = (text: string): string => secrets.reduce((t, s) => t.replaceAll(s, '[hidden]').replaceAll(encodeURIComponent(s), '[hidden]'), text)
     const headers: Record<string, string> = {}
-    for (const [k, v] of res.headers) if (!HIDDEN_HEADERS.test(k)) headers[k] = clean(v)
-    const type = headers['content-type'] ?? ''
-    if (/^text\/event-stream/i.test(type) && res.body) {
-      return { status: res.status, headers, url, bytes: new Uint8Array(0), stream: scrubbed(res.body as unknown as AsyncIterable<Uint8Array>, clean) }
-    }
-    const chunks: Uint8Array[] = []
-    let total = 0
-    for await (const chunk of (res.body ?? []) as AsyncIterable<Uint8Array>) {
-      total += chunk.byteLength
-      if (total > MAX_RESPONSE_BYTES) return refused(413, 'too-large', url)
-      chunks.push(chunk)
-    }
-    let bytes = new Uint8Array(Buffer.concat(chunks))
-    if (secrets.length && TEXT_RE.test(type)) {
+    for (const [k, v] of Object.entries(sent)) if (!HIDDEN_HEADERS.test(k)) headers[k] = clean(v)
+    if (stream) return { status, headers, url, bytes, stream: scrubbed(stream, clean) }
+    if (secrets.length && TEXT_RE.test(headers['content-type'] ?? '')) {
       const text = Buffer.from(bytes).toString('utf8')
       const safe = clean(text)
       if (safe !== text) bytes = new Uint8Array(Buffer.from(safe))
     }
-    return { status: res.status, headers, url, bytes }
+    return { status, headers, url, bytes }
   }
 
-  /** What a WebSocket handshake needs, or null when the address is refused. */
-  async socketHeaders(url: string, from: string): Promise<Record<string, string> | null> {
-    const http = url.replace(/^ws/i, 'http')
-    if (this.lends(new URL(http).origin) === 'read-only') return null
-    const cookies = await this.cookiesFor(http, from, false)
-    return { 'user-agent': BROWSER_UA, ...(cookies.length ? { cookie: cookies.map(c => `${c.name}=${c.value}`).join('; ') } : {}) }
+  /** A connection as the page at `from` would make it, or null where it may only read. */
+  async socket(url: string, protocols: string[], from: string): Promise<SiteSocket | null> {
+    this.options.guard.checkUrl(url, { websocket: true })
+    if (this.lends(new URL(url.replace(/^ws/i, 'http')).origin) === 'read-only') return null
+    await this.written
+    return this.options.browser.socket(this.worldOf({ url, from }), url, protocols, from)
   }
 
   close(): void { for (const { done } of [...this.waiting.values()]) done(false) }

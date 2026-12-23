@@ -571,7 +571,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     const seats = Object.entries(room.summary?.seats ?? {})
     const hosting = Boolean(room.isHost && room.host)
     // Only when something changed: a list that is open must not close under someone's hand.
-    const now = JSON.stringify([seats.map(([d, s]) => [d, name(d), s.role, room.isHere(d), room.matches.get(d)]), hosting, room.following, room.pointing, personal, Boolean(room.page), Boolean(room.solo)])
+    const now = JSON.stringify([seats.map(([d, s]) => [d, name(d), s.role, room.isHere(d), room.matches.get(d)]), hosting, room.following, room.pointing, room.direct, personal, Boolean(room.page), Boolean(room.solo)])
     if (now === peopleShown) return
     peopleShown = now
     const rank = (d: string): number => (d === me ? 0 : d === room.summary?.host ? 1 : room.isHere(d) ? 2 : 3)
@@ -587,6 +587,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
           : button(room.following === device ? 'Following' : 'Follow', room.following === device ? `Stop following ${nick(device)}` : `Scroll along with ${nick(device)}`, () => room.follow(room.following === device ? null : device)))),
       ...(seats.length < 2 ? [h('span', { class: 'small' }, 'No one else is here yet.')] : []),
       h('label', { class: 'setting' }, h('input', { type: 'checkbox', checked: room.pointing, onchange: (ev: Event) => room.setPointing((ev.target as HTMLInputElement).checked) }), ' The others see where I point'),
+      ...(hosting ? [h('label', { class: 'setting', title: 'Saves your upload. The site then sees their internet addresses, and which app they use. What needs your cookies still goes through you.' },
+        h('input', { type: 'checkbox', checked: room.direct, onchange: (ev: Event) => room.setDirect((ev.target as HTMLInputElement).checked) }),
+        ' Others load public parts of the page straight from the site')] : []),
       ...personal.map(({ site, open }) => h('label', { class: 'setting', title: 'Their pages then load fully. Someone who tampers with their own could read anything your account shows there.' },
         h('input', { type: 'checkbox', checked: open, onchange: (ev: Event) => room.lend(site, (ev.target as HTMLInputElement).checked) }),
         ` Others’ pages may load from ${site} with your account`)))

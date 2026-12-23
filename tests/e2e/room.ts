@@ -14,6 +14,7 @@ import {
 import { LogApplicationSession, createLog, createLogIdentity, generateEpochKey, groupEpoch, notaryPolicy } from '@chronolog/peer-session'
 import { NetworkGuard, share, type Share } from '../../src/companion/share.js'
 import type { CompanionOptions } from '../../src/companion/companion.js'
+import { LOADS } from '../browser.js'
 import type { PageOp } from '../../src/types.js'
 import { BROWSER_TOPIC, browserImports } from '../../src/domain.js'
 
@@ -105,7 +106,7 @@ export async function until<T>(check: () => Promise<T>, what: string, timeoutMs 
   }
 }
 
-export async function openRoom({ site, visibility = 'private', ...options }: { site: string; visibility?: 'private' | 'public' } & Partial<CompanionOptions>): Promise<TestRoom> {
+export async function openRoom({ site, visibility = 'private', ...options }: { site: string; visibility?: 'private' | 'public' } & Partial<Omit<CompanionOptions, 'browser'>>): Promise<TestRoom> {
   const closers: Array<() => unknown> = []
   const said: string[] = []
   const owner = createLogIdentity({ accountId: 'app-owner' })
@@ -180,7 +181,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
   closers.push(() => { wss.clients.forEach(c => c.terminate()); server.closeAllConnections(); server.close() })
 
   const origin = new URL(site).origin
-  const shared = await share({ url: site, port: 0, guard: new NetworkGuard({ allowOrigins: /127\.0\.0\.1|localhost/.test(origin) ? [origin] : [] }), ...options })
+  const shared = await share({ url: site, port: 0, browser: LOADS, guard: new NetworkGuard({ allowOrigins: /127\.0\.0\.1|localhost/.test(origin) ? [origin] : [] }), ...options })
   closers.push(() => shared.close())
   shared.on('status', (m: string) => said.push(m))
   const browser: Browser = await (process.env.BROWSER === 'firefox' ? firefox : chromium).launch()

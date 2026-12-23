@@ -3,6 +3,7 @@
 // runtime's questions through `link`, and feeds it other people's actions in the log's order.
 import RUNTIME from 'cb:runtime'
 import type { Cover, Hide, PageHead, PageOp, Pointer, Sum, View } from '../types.js'
+import { unpack } from './unpack.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** No network, no storage, no origin. Everything comes in through one port. */
@@ -77,25 +78,44 @@ const TYPING_MS = 20_000
 /** Everyone's order is compared this far back. */
 const COMPARED = 100
 
-export async function unpack(bytes: Uint8Array, gz: boolean): Promise<ArrayBuffer> {
-  if (!gz) return bytes.slice().buffer as ArrayBuffer
-  return new Response(new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
-}
-
 /** Downloads outlive pages, so the next page of the same site sends only what is new. */
 export class Downloads {
   private readonly blobs = new Map<string, Frame>()
+  /** On their way from the site. */
+  private readonly coming = new Map<string, { frame: Promise<Frame | null>; done(frame: Frame | null): void }>()
 
-  add(frame: Frame): void { this.blobs.set(String(frame.head.hash), frame) }
+  add(frame: Frame): void {
+    const hash = String(frame.head.hash)
+    this.blobs.set(hash, frame)
+    this.arrived(hash, frame)
+  }
+
+  expect(hash: string): void {
+    let done: (frame: Frame | null) => void
+    const frame = new Promise<Frame | null>(resolve => { done = resolve })
+    this.coming.set(hash, { frame, done: done! })
+  }
+
+  private arrived(hash: string, frame: Frame | null): void {
+    this.coming.get(hash)?.done(frame)
+    this.coming.delete(hash)
+  }
+
+  /** Nobody is there any more to send what the site does not. */
+  giveUp(): void { for (const hash of [...this.coming.keys()]) this.arrived(hash, null) }
+
+  isWaiting(hashes: string[]): boolean { return hashes.some(h => this.coming.has(h)) }
+
+  drop(hashes: string[]): void { for (const h of hashes) this.blobs.delete(h) }
 
   /** As it came. */
   raw(hash: string): Frame | undefined { return this.blobs.get(hash) }
 
-  /** Told to the companion, so that nothing comes twice. */
-  get has(): string[] { return [...this.blobs.keys()] }
+  /** Told to the companion, so that nothing comes twice: each file, and what it takes. */
+  get has(): Array<[string, number]> { return [...this.blobs].map(([hash, { body }]) => [hash, body.length]) }
 
   async get(hash: string): Promise<[string, string, ArrayBuffer] | null> {
-    const found = this.blobs.get(hash)
+    const found = this.blobs.get(hash) ?? await this.coming.get(hash)?.frame
     return found ? [hash, String(found.head.type), await unpack(found.body, Boolean(found.head.gz))] : null
   }
 }
@@ -106,7 +126,7 @@ let nextId = 1
 export class Sandbox {
   readonly element: HTMLIFrameElement
   private readonly docs = new Map<string, Doc>()
-  private readonly asked = new Map<number, { doc: Doc; id: number; child?: Child }>()
+  private readonly asked = new Map<number, { doc: Doc; id: number; url: string; child?: Child }>()
   readonly copy = ++copies
   private readonly sockets = new Set<string>()
   /** What the hoster took off the page: also for documents that are yet to open. */
@@ -161,11 +181,12 @@ export class Sandbox {
     if (this.closed) return
     const { id, seed, now } = this.page
     port.postMessage({ t: 'document', page: { id, seed, now }, head, html, blobs, boot: BOOT, frame, still, secretSelectors: SECRET_SELECTORS })
+    for (const [hash] of blobs) doc.has.add(hash)
   }
 
+  /** The files a document does not have yet. It has them once they are posted to it. */
   private async fresh(doc: Doc, hashes: string[]): Promise<Array<[string, string, ArrayBuffer]>> {
     const wanted = [...new Set(hashes)].filter(h => !doc.has.has(h))
-    for (const h of wanted) doc.has.add(h)
     return (await Promise.all(wanted.map(h => this.downloads.get(h)))).filter(b => b !== null)
   }
 
@@ -174,12 +195,12 @@ export class Sandbox {
     if (this.closed) return
     const ask = (head: Head, body?: ArrayBuffer | null, child?: Child): void => {
       const id = nextId++
-      this.asked.set(id, { doc, id: m.id, child })
+      this.asked.set(id, { doc, id: m.id, url: String(m.url).split('#')[0], child })
       this.link.send({ ...head, id, page: this.page.id }, body ? new Uint8Array(body) : undefined)
     }
     switch (m.t) {
       case 'asset': return ask({ t: 'asset', url: m.url, kind: m.kind, from: m.from })
-      case 'fetch': return ask({ t: 'fetch', url: m.url, method: m.method, headers: m.headers, from: m.from, n: m.n, op: m.op, mine: m.mine, k: m.k }, m.body)
+      case 'fetch': return ask({ t: 'fetch', url: m.url, method: m.method, headers: m.headers, mode: m.mode, credentials: m.credentials, view: m.view, from: m.from, n: m.n, op: m.op, mine: m.mine, k: m.k }, m.body)
       case 'child': {
         const child: Child = { frame: m.frame, port: m.port, still: m.still }
         if (child.frame.length > 6) return
@@ -260,6 +281,9 @@ export class Sandbox {
     }
   }
 
+  /** The address of something that is on its way. */
+  addressOf(id: unknown): string | undefined { return this.asked.get(id as number)?.url }
+
   /** A frame from the hoster that belongs to this page. */
   async take({ head, body }: Frame): Promise<void> {
     if (this.closed) return
@@ -270,14 +294,23 @@ export class Sandbox {
       if (!head.stream) this.asked.delete(id as number)
       const { doc, child } = asked
       if (child) {
-        if (head.document) await this.begin(child.port, child.frame, head.document as PageHead, new TextDecoder().decode(await unpack(body, Boolean(head.gz))), child.still)
-        return
+        const inner = head.document as PageHead | undefined
+        if (!inner) return
+        const opened = this.begin(child.port, child.frame, inner, new TextDecoder().decode(await unpack(body, Boolean(head.gz))), child.still)
+        return this.downloads.isWaiting(inner.needs.flatMap(n => n.hash ?? [])) ? undefined : opened
       }
+      const file = head.file ? String(head.file) : null
       const hashes = head.modules ? Object.values(head.modules as Record<string, string>) : head.hash ? [String(head.hash)] : []
-      const blobs = await this.fresh(doc, hashes)
-      const bytes = hashes.length ? null : await unpack(body, Boolean(head.gz))
-      doc.port.postMessage({ ...head, id: asked.id, blobs, body: bytes }, [...(bytes ? [bytes] : [])])
-      if (head.stream) (asked as { open?: boolean }).open = true
+      const pass = async (): Promise<void> => {
+        const blobs = await this.fresh(doc, hashes)
+        const bytes = hashes.length ? null : file ? (await this.downloads.get(file))?.[2] ?? null : await unpack(body, Boolean(head.gz))
+        if (this.closed) return
+        doc.port.postMessage({ ...head, ...(file && !bytes ? { error: 'The file did not come' } : {}), id: asked.id, blobs, body: bytes }, [...(bytes ? [bytes] : [])])
+        for (const [hash] of blobs) doc.has.add(hash)
+      }
+      // The site may take its time. Nothing else waits for that.
+      if (this.downloads.isWaiting(file ? [file] : hashes)) void pass()
+      else await pass()
     } else if (head.t === 'part') {
       const asked = this.asked.get(head.id as number)
       if (!asked) return

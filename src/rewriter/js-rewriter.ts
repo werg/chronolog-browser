@@ -15,6 +15,7 @@
 //   __cb_importScripts                  worker importScripts, after the page has the rewritten files
 import * as acorn from 'acorn'
 import { absoluteUrl } from './url.js'
+import type { Changes } from '../shared/changes.js'
 import { relaxWallFlags } from './ux.js'
 
 export interface RewriteJsOptions {
@@ -32,6 +33,8 @@ export interface RewriteJsResult {
   stackExceeded?: boolean
   /** importScripts addresses found in this file, already absolute when they were literals. */
   workerScripts?: string[]
+  /** What makes this of the original, if the service was asked for it. */
+  changes?: Changes | null
 }
 
 // acorn's parseExprOp is tail recursive, one frame per operand: `a+b+c+...` overflows at

@@ -4,14 +4,14 @@
 // happened. It talks only to the hoster's tab.
 import { randomBytes, randomInt } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import WebSocket from 'ws'
 import type { ApprovalDecision, Hide, PageHead } from '../types.js'
 import { encodeFrame, type Frame, type Head } from '../shared/wire.js'
 import { Kept, isSelector } from './kept.js'
 import { RewriteService } from '../rewriter/rewrite-service.js'
-import { digest, questionOf } from '../shared/requests.js'
+import { nearest, questionOf, sameButWindow, type Asked } from '../shared/requests.js'
+import type { Ask, SiteSocket } from './browser.js'
 import { Fetcher, type FetcherOptions, type SiteResponse } from './fetcher.js'
-import { pack, Site, type AssetKind, type Blob_ } from './site.js'
+import { pack, packFile, Site, type AssetKind, type Blob_, type Open } from './site.js'
 
 const MAX_RECORDED_BYTES = 256 * 1024 * 1024
 /** Copies that ask for the same thing within this time of each other share the answer. */
@@ -21,12 +21,22 @@ const AUTHOR_MS = 60_000
 /** The same, for what the page submits by itself. */
 const SPEAKER_MS = 10_000
 const TWIN_MS = 10_000
+const MAX_SENT = 20_000
+/** Answers from here on are files: each tab gets one once, however often its copies ask. */
+const MIN_FILE_BYTES = 2_000
+/** What a member's tab keeps of files, next to those the open page came with. */
+const MAX_HELD_BYTES = 128 * 1024 * 1024
+/** After so many files in a row that a tab could not load from a server by itself, it is not told to any more. */
+const MAX_MISSES = 3
+/** Where it did get some, others may just differ each time, like a few of Google's map tiles. */
+const MAX_MISSES_WORKS = 12
 const MAX_SOCKETS = 256
 const MAX_SOCKET_LOG = 5_000
 
-interface Answer { response: Promise<SiteResponse>; atMs: number; /** Of what was submitted. */ sign: string; /** Copies that have it. */ given: Set<string>; /** Server-sent events so far. */ live?: Live }
+interface Answer { response: Promise<SiteResponse>; atMs: number; /** What was submitted, as far as it tells submissions apart. */ sent: string; asked: Asked; /** Copies that have it. */ given: Set<string>; packed?: Blob_; /** Server-sent events so far. */ live?: Live }
 interface Live { parts: Uint8Array[]; done: boolean; more: Set<() => void> }
 interface Record_ {
+  loose: string
   /** What the hoster's copy got, in order; for submissions, what everyone got. */
   answers: Answer[]
   recent: Answer | null
@@ -35,7 +45,7 @@ interface Record_ {
 }
 interface User { peer: string; copy: number; key: string; /** "Just me": listens, and never speaks for others. */ alone: boolean }
 interface Socket {
-  ws: WebSocket
+  ws: SiteSocket
   /** Which frame of the page, and the address. */
   slot: string
   /** Several copies listen to this one connection. */
@@ -46,11 +56,22 @@ interface Socket {
   users: Map<string, User>
   sent: number
   sentOps: Set<string>
-  queue: Array<() => void>
 }
+interface Member {
+  /** Files its tab has, with what they take, the longest unused first. */
+  has: Map<string, number>
+  bytes: number
+  /** It loads these from the site by itself, or asks for them after all. */
+  offered: Map<string, Blob_>
+  /** What its tab gets by itself, by server and kind of file: some let others read their pictures but not their scripts. */
+  luck: Map<string, Luck>
+}
+const sourceOf = ({ type, open }: Blob_): string => `${new URL(open!.url).origin} ${type.split(';')[0]}`
+/** `works`: whether a server lets others read what it does not mark, once a file has shown it. */
+interface Luck { misses: number; works?: boolean }
 interface OpenPage {
   /** What the hoster's own copy asked for, and who waits to be let along. */
-  asked: Set<string>
+  asked: Map<string, Asked>
   waiting: Set<() => void>
   /** Origins of the documents on the page. */
   origins: Set<string>
@@ -76,6 +97,9 @@ export interface CompanionOptions extends FetcherOptions {
 
 const str = (v: unknown, max = 8192): string => (typeof v === 'string' ? v.slice(0, max) : '')
 
+/** The first is what counts when a page names none. */
+const oneOf = <T extends string>(v: unknown, all: [T, ...T[]]): T => all.find(a => a === v) ?? all[0]
+
 /** Emits `frame` (bytes for the hoster's tab). */
 export class Companion extends EventEmitter {
   readonly fetcher: Fetcher
@@ -90,8 +114,7 @@ export class Companion extends EventEmitter {
   private readonly kept: Kept
   /** The pages of members who browse by themselves for now. */
   private readonly alone = new Map<string, OpenPage>()
-  /** Which blobs each member's tab already has. */
-  private readonly members = new Map<string, Set<string>>()
+  private readonly members = new Map<string, Member>()
 
   constructor(private readonly options: CompanionOptions) {
     super()
@@ -99,8 +122,13 @@ export class Companion extends EventEmitter {
     this.fetcher = new Fetcher(options)
     this.rewriter = new RewriteService(4, Boolean(options.readable))
     this.site = new Site(this.fetcher, this.rewriter, Boolean(options.readable))
+    options.browser.on('check', this.tellCheck)
     this.fetcher.on('ask', approval => this.send('', { t: 'ask', approval }))
     this.fetcher.on('answered', id => this.send('', { t: 'answered', id }))
+  }
+
+  private readonly tellCheck = (url: string): void => {
+    this.send('', { t: 'notice', message: `${new URL(url).host} wants to check who is visiting. Answer it in the window that the companion opened, then reload the page here.` })
   }
 
   /** `peer` is '' for the hoster's own tab. */
@@ -108,14 +136,64 @@ export class Companion extends EventEmitter {
     this.emit('frame', encodeFrame({ ...head, peer }, body))
   }
 
-  private give(peer: string, blobs: Iterable<Blob_>): void {
-    const has = this.members.get(peer)
-    if (!has) return
-    for (const { hash, type, gz, bytes } of blobs) {
-      if (has.has(hash)) continue
-      has.add(hash)
-      this.send(peer, { t: 'blob', hash, type, gz }, bytes)
+  /** `asked`: what they answer. Its address is not worth repeating; those of map tiles take 5 kB. */
+  private give(peer: string, blobs: Iterable<Blob_>, asked?: { id: unknown; url: string }): void {
+    const member = this.members.get(peer)
+    if (!member) return
+    const now = new Set<string>()
+    for (const blob of blobs) {
+      const { hash, type, size, open } = blob
+      now.add(hash)
+      const had = member.has.get(hash)
+      member.has.delete(hash)
+      const direct = Boolean(peer && open && this.kept.loadDirectly && this.mayTry(member, blob))
+      const takes = direct ? size : blob.bytes.length
+      member.has.set(hash, had ?? takes)
+      if (had !== undefined) continue
+      member.bytes += takes
+      if (direct) {
+        member.offered.set(hash, blob)
+        this.send(peer, { t: 'offer', hash, type, ...(open!.url === asked?.url ? { of: asked.id } : { url: open!.url }), size: open!.size, changed: Boolean(open!.changes) }, open!.changes)
+      } else this.sendBlob(peer, blob)
     }
+    if (member.bytes > MAX_HELD_BYTES) this.drop(peer, member, now)
+  }
+
+  private mayTry(member: Member, blob: Blob_): boolean {
+    const { sure } = blob.open!
+    let luck = member.luck.get(sourceOf(blob))
+    if (!luck) member.luck.set(sourceOf(blob), luck = { misses: 0 })
+    return luck.misses < (luck.works ? MAX_MISSES_WORKS : MAX_MISSES) && (sure || luck.works !== false)
+  }
+
+  private sendBlob(peer: string, { hash, type, gz, bytes }: Blob_): void { this.send(peer, { t: 'blob', hash, type, gz }, bytes) }
+
+  /** Frees the tab of what it did not use for longest. It hears so before anything that counts on it. */
+  private drop(peer: string, member: Member, now: Set<string>): void {
+    // A fresh copy of a page starts from the files that came with it.
+    const keep = new Set([...now, ...member.offered.keys(), ...[this.page, this.alone.get(peer)].flatMap(p => p?.blobs.map(b => b.hash) ?? [])])
+    const hashes: string[] = []
+    for (const [hash, bytes] of member.has) {
+      if (member.bytes <= MAX_HELD_BYTES) break
+      if (keep.has(hash)) continue
+      member.has.delete(hash)
+      member.bytes -= bytes
+      hashes.push(hash)
+    }
+    if (hashes.length) this.send(peer, { t: 'drop', hashes })
+  }
+
+  /** What became of a file the tab was to load by itself. `read`: it got one there, if perhaps not the same. */
+  private loaded(peer: string, hash: string, ok: boolean, read: boolean): void {
+    const member = this.members.get(peer)
+    const blob = member?.offered.get(hash)
+    if (!member || !blob) return
+    member.offered.delete(hash)
+    const luck = member.luck.get(sourceOf(blob))!
+    if (read) luck.works = true
+    else if (!blob.open!.sure) luck.works ??= false
+    luck.misses = ok ? 0 : luck.misses + 1
+    if (!ok) this.sendBlob(peer, blob)
   }
 
   private show(peer: string): void {
@@ -209,11 +287,12 @@ export class Companion extends EventEmitter {
   }
 
   private tellRefuse(): void { this.send('', { t: 'refuse', on: this.kept.refuseCookies }) }
+  private tellDirect(): void { this.send('', { t: 'direct', on: this.kept.loadDirectly }) }
 
   private fresh(made: Awaited<ReturnType<Site['document']>>, by: string): OpenPage {
     const head: PageHead = { ...made.head, id: randomBytes(9).toString('base64url'), by, seed: randomInt(1, 2 ** 31), now: Date.now() }
     return {
-      asked: new Set(), waiting: new Set(), origins: new Set([new URL(head.url).origin]), head, html: pack(made.html, 'text/html'), blobs: made.blobs,
+      asked: new Map(), waiting: new Set(), origins: new Set([new URL(head.url).origin]), head, html: pack(made.html, 'text/html'), blobs: made.blobs,
       records: new Map(), sockets: new Set(), bytes: 0, acted: new Set(), changedAt: 0, over: false, frames: new Map(), hides: [],
     }
   }
@@ -222,7 +301,7 @@ export class Companion extends EventEmitter {
   private release(page: OpenPage | null | undefined): void {
     if (!page || page === this.page || [...this.alone.values()].includes(page)) return
     page.over = true
-    for (const { ws } of page.sockets) ws.terminate()
+    for (const { ws } of page.sockets) ws.close()
   }
 
   private leave(peer: string): void {
@@ -271,16 +350,18 @@ export class Companion extends EventEmitter {
    * On sites where the hoster is signed in, a member gets only what the hoster's copy asked for too,
    * so that nobody reads there out of sight. The hoster can open a site to the others.
    */
-  private async hosterAlso(page: OpenPage, peer: string, url: string, alone: boolean): Promise<boolean> {
+  private async hosterAlso(page: OpenPage, peer: string, url: string, alone: boolean, asked: Asked = { text: url, view: [] }): Promise<boolean> {
     if (!peer) {
-      if (!alone) page.asked.add(url)
+      if (!alone) page.asked.set(url, asked)
       for (const go of [...page.waiting]) go()
       return true
     }
-    if (!this.fetcher.isClosed(url) || page.asked.has(url)) return true
+    const path = url.split('?')[0]
+    const has = (): boolean => !this.fetcher.isClosed(url) || page.asked.has(url) || [...page.asked].some(([u, a]) => u.startsWith(path) && sameButWindow(a, asked))
+    if (has()) return true
     const ok = await new Promise<boolean>(resolve => {
       const end = (is: boolean): void => { clearTimeout(timer); page.waiting.delete(look); resolve(is) }
-      const look = (): void => { if (page.asked.has(url) || !this.fetcher.isClosed(url)) end(true) }
+      const look = (): void => { if (has()) end(true) }
       const timer = setTimeout(end, TWIN_MS, false)
       page.waiting.add(look)
     })
@@ -306,8 +387,9 @@ export class Companion extends EventEmitter {
           if (!peer) {
             this.tellPersonal()
             this.tellRefuse()
+            this.tellDirect()
           }
-          this.members.set(peer, new Set(Array.isArray(head.has) ? head.has.slice(0, 20_000).map(h => str(h, 64)) : []))
+          this.members.set(peer, memberWith(head.has))
           // At once, so that nobody asks again while a large page is on its way.
           this.send(peer, { t: 'welcome' })
           return this.show(peer)
@@ -347,6 +429,12 @@ export class Companion extends EventEmitter {
           if (peer) return
           this.keep(() => this.kept.setRefuse(Boolean(head.on)))
           return this.tellRefuse()
+        case 'direct':
+          if (peer) return
+          this.keep(() => this.kept.setDirect(Boolean(head.on)))
+          return this.tellDirect()
+        case 'got': return this.loaded(peer, str(head.hash, 64), true, true)
+        case 'need': return this.loaded(peer, str(head.hash, 64), false, head.read === true)
         case 'asset': return await this.asset(peer, head)
         case 'fetch': return await this.answer(peer, head, body)
         case 'document': {
@@ -393,7 +481,7 @@ export class Companion extends EventEmitter {
     const from = this.fromOf(page, head)
     if (!peer) void this.hosterAlso(page, peer, url, Boolean(head.alone))
     const bare = Boolean(peer) && this.fetcher.isClosed(url) && !page.asked.has(url)
-    const kind = (['script', 'module', 'style'].includes(str(head.kind)) ? head.kind : 'raw') as AssetKind
+    const kind = (['font', 'script', 'module', 'style'].includes(str(head.kind)) ? head.kind : 'raw') as AssetKind
     if (kind === 'module') {
       const mods = await this.site.modules([url], from, {}, Boolean(peer) && !page.asked.has(url))
       const found = [...mods].filter((m): m is [string, Blob_] => m[1] !== null)
@@ -417,29 +505,36 @@ export class Companion extends EventEmitter {
     const request = {
       url, method, headers: (head.headers ?? {}) as Record<string, string>, body: body.length ? body : null, from: this.fromOf(page, head), op, author: str(head.author),
       guest: Boolean(peer) && !page.asked.has(url),
+      mode: oneOf<Ask['mode']>(head.mode, ['cors', 'no-cors', 'same-origin']), credentials: oneOf<Ask['credentials']>(head.credentials, ['same-origin', 'include', 'omit']),
     }
     // A submission is the same one however its body differs between copies (ids, timestamps).
-    const { key, writes } = questionOf({ t: 'fetch', url, method, op, k: head.k }, body)
+    const { key, loose, writes } = questionOf({ t: 'fetch', url, method, op, k: head.k }, body)
     if (writes && alone) {
       if (op) this.send(peer, { t: 'notice', message: 'Nothing was submitted: “Just me” is on.' })
       return this.send(peer, { t: 'reply', id: head.id, status: 403, headers: {}, url, gz: false })
     }
-    if (!writes && !(await this.hosterAlso(page, peer, url, alone))) return this.send(peer, { t: 'reply', id: head.id, status: 403, error: 'Not open for you' })
+    const asked: Asked = { text: `${url} ${new TextDecoder().decode(body.subarray(0, MAX_SENT))}`, view: Array.isArray(head.view) ? head.view.slice(0, 2).map(Number) : [] }
+    if (!writes && !(await this.hosterAlso(page, peer, url, alone, asked))) return this.send(peer, { t: 'reply', id: head.id, status: 403, error: 'Not open for you' })
     let record = page.records.get(key)
-    if (!record) page.records.set(key, record = { answers: [], recent: null, wanted: new Set() })
+    if (!record) page.records.set(key, record = { loose, answers: [], recent: null, wanted: new Set() })
     const who = `${peer}${alone ? ' alone' : ''}`
 
     // Repeating the past: what the hoster's copy got then.
     let answer: Answer | undefined = writes && op ? record.answers[0] : Number.isInteger(head.n) && Number(head.n) >= 0 ? record.answers[Number(head.n)] : undefined
     // What a page submits by itself later on was submitted before this copy opened, if the hoster had the page
     // for longer: then that is the answer here, too.
-    const sign = writes ? digest(body) : ''
+    const sent = writes ? new TextDecoder().decode(body.subarray(0, MAX_SENT)) : ''
     if (!answer && writes && !op && peer) {
       const left = record.answers.filter(a => !a.given.has(who))
-      answer = left.find(a => a.sign === sign) ?? left[0]
+      answer = left[nearest(sent, left.map(a => a.sent))]
     }
     const { recent } = record
     if (!answer && !(writes && !peer) && recent && !recent.given.has(who) && Date.now() - recent.atMs < (writes ? SPEAKER_MS : TOGETHER_MS) && (writes || recent.atMs >= page.changedAt)) answer = recent
+    // The same question from a window of another size: one answer for all, or each would see other results.
+    if (!answer && !writes && !alone && !record.answers.length) {
+      const near = [...page.records.values()].filter(r => r !== record && r.loose === loose).flatMap(r => r.recent && !r.answers.includes(r.recent) ? [...r.answers, r.recent] : r.answers)
+      answer = near.find(a => !a.given.has(who) && (head.n === 0 && peer ? true : Date.now() - a.atMs < TOGETHER_MS && a.atMs >= page.changedAt) && sameButWindow(a.asked, asked))
+    }
     if (!answer && writes && (op ? !head.mine : peer)) {
       // One copy submits for all: that of the person who acted, or the hoster's for what the page does by itself.
       answer = await new Promise<Answer | undefined>(resolve => {
@@ -450,7 +545,7 @@ export class Companion extends EventEmitter {
       if (!answer) return this.send(peer, { t: 'reply', id: head.id, status: 504, error: 'Not submitted' })
     }
     if (!answer) {
-      const made: Answer = answer = { atMs: Date.now(), sign, given: new Set(), response: this.fetcher.fetch(request) }
+      const made: Answer = answer = { atMs: Date.now(), sent, asked, given: new Set(), response: this.fetcher.fetch(request) }
       record.recent = made
       if (writes) record.answers.push(made)
       for (const tell of [...record.wanted]) tell(made)
@@ -463,9 +558,17 @@ export class Companion extends EventEmitter {
     }
     answer.given.add(who)
     if (!writes && !peer && !alone && page.bytes < MAX_RECORDED_BYTES && !record.answers.includes(answer)) record.answers.push(answer)
-    const { status, headers, bytes, url: finalUrl } = await answer.response
-    const packed = pack(bytes, headers['content-type'] ?? '')
-    this.send(peer, { t: 'reply', id: head.id, status, headers, url: finalUrl, gz: packed.gz, stream: Boolean(answer.live) }, packed.bytes)
+    const response = await answer.response
+    const { status, headers, url: finalUrl, opaque, failed } = response
+    if (failed) return this.send(peer, { t: 'reply', id: head.id, status, error: headers['x-shared-browser'] })
+    const packed = answer.packed ??= packFile(response, headers['content-type'] ?? '')
+    // Addresses can be longer than the answers. The tab knows the one it asked for.
+    const reply = { t: 'reply', id: head.id, status, headers, ...(finalUrl === url.split('#')[0] ? {} : { url: finalUrl }), opaque, stream: Boolean(answer.live) }
+    if (writes || answer.live || packed.bytes.length < MIN_FILE_BYTES) this.send(peer, { ...reply, gz: packed.gz }, packed.bytes)
+    else {
+      this.give(peer, [packed], { id: head.id, url: url.split('#')[0] })
+      this.send(peer, { ...reply, file: packed.hash })
+    }
     if (answer.live) await this.stream(peer, head.id, answer.live)
   }
 
@@ -506,13 +609,10 @@ export class Companion extends EventEmitter {
     const closed = (code: number): void => this.send(peer, { t: 'ws-closed', key: user.key, copy: user.copy, code })
     if (!page) return closed(1001)
     const url = str(head.url)
-    const target = this.options.guard.checkUrl(url, { websocket: true })
     const from = this.fromOf(page, head)
     if (!(await this.hosterAlso(page, peer, url, user.alone))) return closed(1008)
     const slot = user.key.split('|').slice(0, 2).join('|')
     const strict = await this.fetcher.speaksForHoster(url, from)
-    const headers = await this.fetcher.socketHeaders(url, from)
-    if (!headers) return closed(1008)
     const shared = strict || (page.acted.has(slot) && !user.alone)
     const known = shared && [...page.sockets].find(s => s.shared && s.slot === slot && !s.users.has(id))
     if (known) {
@@ -522,28 +622,20 @@ export class Companion extends EventEmitter {
     }
     if (page.over || page.sockets.size >= MAX_SOCKETS) return closed(1013)
     const protocols = Array.isArray(head.protocols) ? head.protocols.map(p => str(p, 200)) : []
-    const ws = new WebSocket(url, protocols, {
-      headers, origin: new URL(from).origin, lookup: this.options.guard.lookupFor(target) as never, handshakeTimeout: 20_000, maxPayload: 8 * 1024 * 1024, followRedirects: false,
-    })
-    const socket: Socket = { ws, slot, shared, strict, log: [], users: new Map([[id, user]]), sent: 0, sentOps: new Set(), queue: [] }
+    const ws = await this.fetcher.socket(url, protocols, from)
+    if (!ws) return closed(1008)
+    const socket: Socket = { ws, slot, shared, strict, log: [], users: new Map([[id, user]]), sent: 0, sentOps: new Set() }
     page.sockets.add(socket)
     const all = (h: Head, body?: Uint8Array): void => {
       socket.log.push({ head: h, body })
       if (socket.log.length > MAX_SOCKET_LOG) socket.log.splice(1, 1)
       for (const u of socket.users.values()) this.send(u.peer, { ...h, key: u.key, copy: u.copy }, body)
     }
-    ws.on('open', () => {
-      all({ t: 'ws-opened', protocol: ws.protocol })
-      for (const go of socket.queue.splice(0)) go()
-    })
-    ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], binary) => {
-      const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as Buffer)
-      all({ t: 'ws-message', binary }, new Uint8Array(bytes))
-    })
-    ws.on('error', () => {})
-    ws.on('close', (code, reason) => {
+    ws.on('open', (protocol: string) => all({ t: 'ws-opened', protocol }))
+    ws.on('message', (bytes: Uint8Array, binary: boolean) => all({ t: 'ws-message', binary }, bytes))
+    ws.on('close', (code: number, reason: string) => {
       page.sockets.delete(socket)
-      all({ t: 'ws-closed', code, reason: reason.toString() })
+      all({ t: 'ws-closed', code, reason })
     })
   }
 
@@ -561,7 +653,7 @@ export class Companion extends EventEmitter {
       socket.shared = true
       for (const other of [...page.sockets]) {
         if (other === socket || other.shared || other.slot !== socket.slot || [...other.users.values()].every(u => u.alone)) continue
-        other.ws.terminate()
+        other.ws.close()
       }
     } else if (socket.shared) {
       // Sent by the page itself: one copy speaks for all. Another that takes over starts where that one was.
@@ -569,9 +661,7 @@ export class Companion extends EventEmitter {
       if (user !== speaker || Number(head.i) < socket.sent) return
       socket.sent = Number(head.i) + 1
     } else socket.sent = Math.max(socket.sent, Number(head.i) + 1 || 0)
-    const go = (): void => socket.ws.send(head.binary ? body : new TextDecoder().decode(body))
-    if (socket.ws.readyState === WebSocket.CONNECTING) socket.queue.push(go)
-    else if (socket.ws.readyState === WebSocket.OPEN) go()
+    socket.ws.send(body, Boolean(head.binary))
   }
 
   async close(): Promise<void> {
@@ -580,8 +670,15 @@ export class Companion extends EventEmitter {
     this.leaveAll()
     this.release(page)
     this.fetcher.close()
+    this.options.browser.off('check', this.tellCheck)
     await this.rewriter.close()
   }
+}
+
+/** `has`: files the tab kept from before, each with what it takes. */
+function memberWith(has: unknown): Member {
+  const files = (Array.isArray(has) ? has.slice(0, 20_000) : []).filter(Array.isArray).map(([hash, bytes]) => [str(hash, 64), Math.max(0, Number(bytes) || 0)] as const)
+  return { has: new Map(files), bytes: files.reduce((all, [, bytes]) => all + bytes, 0), offered: new Map(), luck: new Map() }
 }
 
 async function follow(live: Live, stream: AsyncIterable<Uint8Array>, over: () => boolean): Promise<void> {

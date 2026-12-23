@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // A site with one of everything a shared page has to get right.
+import { createHash } from 'node:crypto'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
 
-export interface TestSite { url: string; counts: Record<string, number>; close(): void }
+export interface TestSite { url: string; counts: Record<string, number>; /** Files of `/media`, each with the origin that asked. */ asked: string[]; close(): void }
 
 const page = (title: string, body: string): string => `<!doctype html><html><head><title>${title}</title><link rel="stylesheet" href="/style.css"></head><body>${body}</body></html>`
 
@@ -67,6 +68,8 @@ const HOME = page('Home', `
 
 export async function startSite(): Promise<TestSite> {
   const counts: Record<string, number> = {}
+  const asked: string[] = []
+  let results = 0
   const server = http.createServer((req, res) => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0]
@@ -82,7 +85,8 @@ export async function startSite(): Promise<TestSite> {
       if (path === '/lazy.js') return send('text/javascript', "import { word } from './word.js'; export const say = () => word + ' ' + new URL(import.meta.url).pathname")
       if (path === '/word.js') return send('text/javascript', "export const word = 'lazy'")
       if (path === '/worker.js') return send('text/javascript', 'onmessage = e => postMessage(e.data * 2 + 2 + location.pathname)')
-      if (path === '/dyn') return send('text/html', page('Dyn', `
+      if (path === '/dyn') return send('text/html', page('Dyn', `<span id="self"></span><span id="added"></span><script src="/dyn-self.js" project="p1"></script>
+<script>{ const added = document.createElement('script'); added.type = 'module'; added.integrity = 'sha384-Lc+qXGpKP0r75Vowm8racOIUm419zZW7rnyDtTgoKprYLWkQE3j21wSYC1lZxmd8'; added.src = '/dyn-added.js'; document.head.append(added) }</script>
 <p id="eval"></p><p id="made"></p><p id="written"></p><p id="worker"></p><p id="blob"></p><p id="blobsrc"></p><p id="tick"></p>
 <script>
   const show = (id, v) => { document.getElementById(id).textContent = v }
@@ -104,6 +108,8 @@ export async function startSite(): Promise<TestSite> {
 </script>`))
       if (path === '/dyn-written.js') return send('text/javascript', 'document.getElementById("written").textContent = location.pathname')
       if (path === '/dyn-worker.js') return send('text/javascript', 'importScripts("/dyn-lib.js"); onmessage = () => postMessage(self.lib + location.pathname)')
+      if (path === '/dyn-added.js') return send('text/javascript', "import { word } from './word.js'; document.getElementById('added').textContent = word")
+      if (path === '/dyn-self.js') return send('text/javascript', `document.getElementById('self').textContent = [document.querySelector('script[src*="/dyn-self"]').getAttribute('project'), document.querySelectorAll('script[src="/dyn-self.js"]').length].join()`)
       if (path === '/dyn-lib.js') return send('text/javascript', 'self.lib = "lib"')
       if (path === '/api/feed') return send('text/plain', `feed ${counts[key]} ${Math.random()}`)
       if (path === '/api/save') return send('text/plain', String(counts[key]))
@@ -126,7 +132,7 @@ ${Array.from({ length: 30 }, (_, i) => `<article id="post${i}" style="height:${2
       // Pinned columns belong to the page
       if (path === '/pinned') return send('text/html', page('Pinned', `<div style="width:560px">${'<p>A post that is worth reading</p>'.repeat(30)}</div><div style="position:fixed;top:0;bottom:0;left:600px;width:300px;background:#eee">Trending <button id="more">More</button></div>`))
       // Cookie boxes: one that comes late and can be refused, on the first page and the next, and one that only takes a yes
-      if (path === '/jar' || path === '/jar2' || path === '/yes') return send('text/html', page('Jar', `<h1>Rooms</h1><button>Reject all</button><p id="saved"></p><a id="next" href="/jar2">Next</a><input id="note">
+      if (path === '/jar' || path === '/jar2' || path === '/yes') return send('text/html', page('Jar', `<h1>Rooms</h1><i id="at">${path}</i><button>Reject all</button><p id="saved"></p><a id="next" href="/jar2">Next</a><input id="note">
 <script>const saved = document.getElementById('saved'); let refused = 0
 setTimeout(() => { const d = document.createElement('div'); d.id = 'jar'; d.style = 'position:fixed;left:0;right:0;bottom:0;height:120px;background:#fff'
 d.innerHTML = 'We and our 900 partners use cookies. <button aria-expanded="false">Necessary cookies</button> <button id="all">Accept all</button>' + (location.pathname === '/yes' ? '' : ' <button id="few">Only necessary</button>')
@@ -160,12 +166,47 @@ seen.textContent = 'lang ' + localStorage.lang
 const ask = name => fetch('/graph', { method: 'POST', body: JSON.stringify({ operationName: name, at: Math.random() }) }).then(r => r.text())
 setTimeout(async () => { const tax = ask('tax'); document.getElementById('rates').textContent = 'rate ' + await ask('rate') + ', tax ' + await tax }, 2500)</script>`))
       if (path === '/wide.ttf') return send('font/ttf', WIDE_FONT)
-      if (path === '/look') return send('text/html', page('Look', `<style>@font-face{font-family:"Test Wide";src:url(/wide.ttf) format("truetype")} span{font:20px monospace}</style>
+      // From another address, and called something else, as Google's icon font is
+      if (path === '/far.ttf') return send('text/html', WIDE_FONT, { 'x-content-type-options': 'nosniff', 'access-control-allow-origin': '*' })
+      if (path === '/look') return send('text/html', page('Look', `<style>@font-face{font-family:"Test Wide";src:url(/wide.ttf) format("truetype")} @font-face{font-family:"Far Wide";src:url(//localhost:${req.headers.host!.split(':')[1]}/far.ttf) format("truetype")} span{font:20px monospace} .logo{content:var(--logo)}</style>
+<span id="far" style="font-family:'Far Wide',monospace">AAAA</span><div id="rows"></div>
 <span id="styled" style="font-family:'Test Wide',monospace">AAAA</span><br><span id="scripted" style="font-family:'Script Wide',monospace">AAAA</span><p id="consent"></p>
 <script>document.fonts.add(new FontFace('Script Wide', 'url(/wide.ttf)'))
 document.getElementById('consent').textContent = 'cookieStore' in window ? 'cookieStore' : 'document.cookie'
 const box = document.createElement('div'); box.innerHTML = '<img id="late" src="//' + location.host + '/pic.svg" width="40" height="40">'
-setTimeout(() => document.body.append(box), 800)</script>`))
+setTimeout(() => document.body.append(box), 800)
+const rows = () => { document.getElementById('rows').innerHTML = '<div class="logo" style="--logo: url(' + location.origin + '/pic.svg)"></div>' }
+rows(); const redraw = setInterval(() => { if (getComputedStyle(document.querySelector('.logo')).content.includes('blob:')) { clearInterval(redraw); rows(); document.getElementById('rows').className = 'again' } }, 300)</script>`))
+      // Sends the size of its window along, gets other results each time, and says how it wants to be answered
+      if (path === '/window') return send('text/html', page('Window', `<p id="results"></p><p id="again"></p><p id="anonymous"></p><p id="opaque"></p>
+<script>const show = (id, url, options) => fetch(url, options).then(async r => { document.getElementById(id).textContent = r.type === 'opaque' ? 'opaque' : await r.text() })
+const search = id => show(id, '/results?q=cafes&w=' + innerWidth + '&h=' + innerHeight + '&list=' + (innerHeight - 20) + '&span=' + innerHeight * 26.637 + '&at=' + Date.now())
+document.cookie = 'who=ada'; search('results'); document.getElementById('again').onclick = () => search('again'); document.getElementById('again').textContent = 'Again'
+show('anonymous', '/who', { credentials: 'omit' }); show('opaque', '//localhost:' + location.port + '/who', { mode: 'no-cors' })</script>`))
+      // Public files at another address, one of them different each time, and one that is not for everyone
+      if (path === '/media') return send('text/html', page('Media', `<p id="film"></p><button id="again">Again</button>
+<script>const far = '//localhost:' + location.port
+document.body.insertAdjacentHTML('beforeend', '<img id="open" src="' + far + '/open.svg"><img id="fickle" src="' + far + '/fickle.svg"><img id="own" src="/own.svg">')
+document.head.append(Object.assign(document.createElement('script'), { src: far + '/far.js' }))
+let n = 0; const film = async () => { const b = await (await fetch(far + '/film.bin')).arrayBuffer(); document.getElementById('film').textContent = 'film ' + b.byteLength + ' ' + ++n }
+film(); document.getElementById('again').onclick = film</script>`))
+      if (['/open.svg', '/fickle.svg', '/own.svg'].includes(path)) {
+        asked.push(`${path} ${req.headers.origin ?? 'tag'}`)
+        // As large packed as unpacked, like a real picture
+        const filling = Array.from({ length: 600 }, (_, i) => createHash('sha256').update(`${path} ${i} ${path === '/fickle.svg' ? Math.random() : ''}`).digest('base64')).join('')
+        return send('image/svg+xml', `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><!--${filling}--><rect width="40" height="40" fill="red"/></svg>`, path === '/own.svg' ? {} : { 'access-control-allow-origin': '*' })
+      }
+      if (path === '/led') return void res.writeHead(302, { location: '/led-there' }).end()
+      if (path === '/far.js') {
+        asked.push(`${path} ${req.headers.origin ?? 'tag'}`)
+        return send('text/javascript', `document.body.dataset.at = window.location.pathname;${Array.from({ length: 3_000 }, (_, i) => `function part${i}() { return ${Math.sin(i)} }`).join('\n')}`, { 'access-control-allow-origin': '*' })
+      }
+      if (path === '/film.bin') {
+        asked.push(`${path} ${req.headers.origin ?? 'tag'}`)
+        return send('video/mp4', Buffer.alloc(300_000, 7), { 'access-control-allow-origin': '*' })
+      }
+      if (path === '/results') return send('text/plain', `result ${++results}`)
+      if (path === '/who') return send('text/plain', req.headers.cookie?.includes('who=') ? 'known' : 'nobody', { 'cache-control': 'no-store' })
       // As large sites are: a lot of elements at once, a script that takes the global name away, and a map that is put together differently each time
       if (path === '/large') return send('text/html', page('Large', `<div id="many"></div><div id="layers"><div style="width:800px;height:400px"><canvas width="800" height="400"></canvas></div></div><p id="zoom">0</p><p id="where"></p>
 <script>window.globalThis = null
@@ -239,7 +280,7 @@ let z = 0; document.querySelector('canvas').parentElement.addEventListener('whee
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   return {
-    url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, counts,
+    url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, counts, asked,
     close: () => { wss.clients.forEach(c => c.terminate()); server.closeAllConnections(); server.close() },
   }
 }

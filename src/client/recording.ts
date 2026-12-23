@@ -5,7 +5,8 @@ import { questionOf } from '../shared/requests.js'
 import { decodeFrame, type Frame, type Head } from '../shared/wire.js'
 import type { PageHead, PageOp, PageRecord } from '../types.js'
 import { hashesOf, type ContentStore } from './recorder.js'
-import { Downloads, Sandbox, unpack } from './sandbox.js'
+import { Downloads, Sandbox } from './sandbox.js'
+import { unpack } from './unpack.js'
 
 interface HistoryPage {
   readonly commands: ReadonlyArray<{

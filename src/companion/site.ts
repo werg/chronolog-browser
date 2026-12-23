@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import type { DocumentHead, Need } from '../types.js'
+import { changesOf, type Changes } from '../shared/changes.js'
 import type { RewriteService } from '../rewriter/rewrite-service.js'
 import { rewriteCss } from '../rewriter/css-rewriter.js'
 import { rewriteHtml } from '../rewriter/html-rewriter.js'
@@ -10,15 +11,39 @@ import { unminifyJs } from '../rewriter/unminify.js'
 import { isCruftUrl } from '../rewriter/ux.js'
 import { EMPTY_STORAGE, type Fetcher, type PageRequest, type SiteResponse } from './fetcher.js'
 
-export interface Blob_ { hash: string; type: string; bytes: Uint8Array; gz: boolean; /** Unpacked size. */ size: number }
+export interface Blob_ { hash: string; type: string; bytes: Uint8Array; gz: boolean; /** Unpacked size. */ size: number; /** How others can get it without the hoster. */ open?: Open }
+/** `size`: of the file at `url`. `changes`: what makes this of it, packed. */
+export interface Open { url: string; sure: boolean; size: number; changes?: Uint8Array }
 export interface Asset { blob: Blob_ | null; status: number; imports: string[]; workerScripts?: string[] }
-export type AssetKind = 'raw' | 'script' | 'module' | 'style'
+export type AssetKind = 'raw' | 'font' | 'script' | 'module' | 'style'
 
 const MAX_CACHE_BYTES = 256 * 1024 * 1024
 const MAX_MODULES = 3000
 const MAX_CSS_DEPTH = 5
 const TEXT_RE = /^(?:text\/|application\/(?:[\w.+-]*json|[\w.+-]*javascript|[\w.+-]*xml|wasm)|image\/svg|font\/(?:ttf|otf))/i
 
+/** The same for everyone who asks, as far as one can tell. */
+const MEDIA_RE = /^(?:image|font|audio|video)\/|^application\/(?:octet-stream|(?:x-)?font|vnd\.ms-fontobject)/i
+const isLasting = (control = ''): boolean => !/no-store|no-cache/i.test(control) && (/immutable/i.test(control) || Number(/max-age=(\d+)/i.exec(control)?.[1] ?? 0) >= 600)
+/** Less than this is sent sooner than looked for. */
+const MIN_SAVED_BYTES = 3_000
+
+/** A file that came from the site and is passed on as it is. */
+export function packFile({ bytes, headers, url, open }: SiteResponse, type: string): Blob_ {
+  const blob = pack(bytes, type)
+  const fixed = MEDIA_RE.test(headers['content-type'] ?? '') || isLasting(headers['cache-control'])
+  return open && fixed && blob.bytes.length - url.length >= MIN_SAVED_BYTES ? { ...blob, open: { url, sure: open === 'sure', size: bytes.length } } : blob
+}
+
+/** One that was rewritten. */
+function packRewritten(text: string, type: string, { bytes, url, open }: SiteResponse, changes: Changes | null | undefined): Blob_ {
+  const blob = pack(Buffer.from(text), type)
+  if (!open || !changes) return blob
+  const packed = new Uint8Array(gzipSync(JSON.stringify(changes), { level: 7 }))
+  return blob.bytes.length - packed.length - url.length >= MIN_SAVED_BYTES ? { ...blob, open: { url, sure: open === 'sure', size: bytes.length, changes: packed } } : blob
+}
+
+/** The name is that of the type and the contents: a member's tab checks it (`client/direct.ts`). */
 export function pack(bytes: Uint8Array, type: string): Blob_ {
   const hash = createHash('sha256').update(type).update('\0').update(bytes).digest('base64url').slice(0, 22)
   const small = bytes.length > 300 && TEXT_RE.test(type) ? gzipSync(bytes, { level: 7 }) : null
@@ -30,6 +55,10 @@ export function pack(bytes: Uint8Array, type: string): Blob_ {
 function decodeText({ bytes, headers }: SiteResponse, sniffHtml = false): string {
   let label = /charset=["']?([\w-]+)/i.exec(headers['content-type'] ?? '')?.[1]
   if (!label && sniffHtml) label = /<meta[^>]+charset=["']?([\w-]+)/i.exec(Buffer.from(bytes.subarray(0, 2048)).toString('latin1'))?.[1]
+  // Browsers hand out text they already turned into UTF-8, whatever the site calls it.
+  if (label && !/^utf-?8$/i.test(label) && bytes.some(b => b > 127)) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { /* as the site calls it, then */ }
+  }
   try {
     return new TextDecoder(label ?? 'utf-8').decode(bytes)
   } catch {
@@ -44,6 +73,7 @@ const MAX_PREFETCH = 40
 
 /** Script addresses a page may write later with document.write, which cannot wait for a download. */
 function writtenScripts(html: string, base: string, pageUrl = base): string[] {
+  if (!/document\.write/.test(html)) return []
   const dirs = new Set<string>([base])
   for (const m of html.matchAll(DIRISH)) {
     try { dirs.add(new URL(m[1], base).href) } catch { /* ignored */ }
@@ -105,15 +135,19 @@ export class Site {
     if (kind === 'style' && isCruftUrl(url, from)) {
       return { blob: pack(Buffer.from(''), 'text/css'), status: 200, imports: [] }
     }
-    const res = await this.fetcher.fetch({ url, method: 'GET', headers: {}, body: null, from, bare })
+    // Browsers load fonts this way, and hide one from another site that says it is something else.
+    const res = await this.fetcher.fetch({ url, method: 'GET', headers: {}, body: null, from, bare, ...(kind === 'font' ? { mode: 'cors' as const } : {}) })
     if (res.status >= 400 || res.stream) return { blob: null, status: res.status, imports: [] }
     const type = res.headers['content-type'] ?? 'application/octet-stream'
-    if (kind === 'raw') return { blob: pack(res.bytes, type), status: res.status, imports: [] }
+    if (kind === 'raw' || kind === 'font') return { blob: packFile(res, type), status: res.status, imports: [] }
     const text = decodeText(res)
-    if (kind === 'style') return { blob: pack(Buffer.from(await this.style(text, res.url, from, bare)), 'text/css'), status: res.status, imports: [] }
+    if (kind === 'style') {
+      const css = await this.style(text, res.url, from, bare)
+      return { blob: packRewritten(css, 'text/css', res, res.open ? changesOf(text, css) : null), status: res.status, imports: [] }
+    }
     // JSON and CSS modules are rare; anything else a module imports is script.
-    const { code, imports, workerScripts } = await this.rewriter.rewrite(text, { baseUrl: res.url, isModule: kind === 'module' })
-    return { blob: pack(Buffer.from(code), 'text/javascript'), status: res.status, imports, ...(workerScripts?.length ? { workerScripts } : {}) }
+    const { code, imports, workerScripts, changes } = await this.rewriter.rewrite(text, { baseUrl: res.url, isModule: kind === 'module' }, Boolean(res.open))
+    return { blob: packRewritten(code, 'text/javascript', res, changes), status: res.status, imports, ...(workerScripts?.length ? { workerScripts } : {}) }
   }
 
   /** Rewritten CSS with its imports in place, since the sandbox could not load them. */

@@ -35,7 +35,7 @@ export function joinFrames(frames: Uint8Array[]): Uint8Array {
 }
 
 export const hashesOf = (head: Head): string[] => [
-  ...(head.hash ? [String(head.hash)] : []), ...Object.values((head.modules ?? {}) as Record<string, string>),
+  ...(head.hash ? [String(head.hash)] : []), ...(head.file ? [String(head.file)] : []), ...Object.values((head.modules ?? {}) as Record<string, string>),
   ...((head.document as DocumentHead | undefined)?.needs ?? []).flatMap(n => (n.hash ? [n.hash] : [])),
 ]
 

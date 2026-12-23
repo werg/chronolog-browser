@@ -5,6 +5,7 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Page } from 'playwright'
+import { NetworkGuard } from '../../src/companion/share.js'
 import { frameOf, logOf, openRoom, until } from './room.js'
 import { startSite } from './site.js'
 
@@ -174,7 +175,7 @@ test('a large site', { timeout: 90_000 }, async (t: TestContext) => {
 test('a page looks as it does elsewhere', { timeout: 60_000 }, async (t: TestContext) => {
   const site = await startSite()
   t.after(() => site.close())
-  const room = await openRoom({ site: `${site.url}/look` })
+  const room = await openRoom({ site: `${site.url}/look`, guard: new NetworkGuard({ allowOrigins: [site.url, site.url.replace('127.0.0.1', 'localhost')] }) })
   t.after(() => room.close())
   const ada = await room.open('Ada')
   await room.pair(ada)
@@ -184,6 +185,14 @@ test('a page looks as it does elsewhere', { timeout: 60_000 }, async (t: TestCon
     for (const id of ['styled', 'scripted']) await until(async () => (await page.locator(`#${id}`).evaluate(el => (el as HTMLElement).offsetWidth)) > 200, `${id} text is wide`, 15_000)
   })
 
+  await t.test('a font from another site that calls it something else is used', async () => {
+    await until(async () => (await page.locator('#far').evaluate(el => (el as HTMLElement).offsetWidth)) > 200, 'far text is wide', 15_000)
+  })
+
+  await t.test('pictures from styles are there again when the site draws its list anew', async () => {
+    await until(() => page.locator('#rows.again .logo').evaluateAll(all => all.length === 1 && getComputedStyle(all[0]).content.includes('blob:')), 'shown again', 15_000)
+  })
+
   await t.test('a picture that was made before it was added is shown', async () => {
     await until(async () => (await page.locator('#late').evaluate(el => (el as HTMLImageElement).naturalWidth)) > 0, 'shown', 15_000)
   })
@@ -191,6 +200,25 @@ test('a page looks as it does elsewhere', { timeout: 60_000 }, async (t: TestCon
   await t.test('sites find no cookieStore, which throws in a sandbox', async () => {
     assert.equal(await page.locator('#consent').innerText(), 'document.cookie')
   })
+})
+
+test('results are the same in windows of other sizes, and requests go out as the page made them', { timeout: 60_000 }, async (t: TestContext) => {
+  const site = await startSite()
+  t.after(() => site.close())
+  const room = await openRoom({ site: `${site.url}/window`, guard: new NetworkGuard({ allowOrigins: [site.url, site.url.replace('127.0.0.1', 'localhost')] }) })
+  t.after(() => room.close())
+  const [ada, bob] = await Promise.all([room.open('Ada'), room.open('Bob')])
+  await ada.setViewportSize({ width: 1500, height: 740 })
+  await room.linked(ada, bob)
+  await room.pair(ada)
+  const text = (page: Page, id: string) => frameOf(page).locator(`#${id}`).innerText()
+  for (const page of [ada, bob]) await until(async () => /^result/.test(await text(page, 'results')), 'has results')
+  assert.equal(await text(bob, 'results'), await text(ada, 'results'))
+  await frameOf(bob).locator('#again').click()
+  for (const page of [ada, bob]) await until(async () => /^result/.test(await text(page, 'again')), 'has new results')
+  assert.equal(await text(bob, 'again'), await text(ada, 'again'))
+  assert.notEqual(await text(ada, 'again'), await text(ada, 'results'))
+  for (const page of [ada, bob]) assert.deepEqual([await text(page, 'anonymous'), await text(page, 'opaque')], ['nobody', 'opaque'])
 })
 
 test('a map zooms on the same place in windows of other sizes', { timeout: 60_000 }, async (t: TestContext) => {

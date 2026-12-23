@@ -45,7 +45,7 @@ The view is one file with no imports. It works in a Shadow DOM and follows `--ds
 npm run build && node scripts/vendor-into.mjs ../my-app/vendor
 ```
 
-**If your app sets a Content-Security-Policy**, the shared page inherits it and most sites will not run. The policy has to allow `script-src 'unsafe-inline' 'unsafe-eval' blob: data:`, `blob:` and `data:` for styles, images, fonts, media, workers and frames, and `connect-src ws://127.0.0.1:*` for the hoster. The shared page gets a stricter policy of its own on top.
+**If your app sets a Content-Security-Policy**, the shared page inherits it and most sites will not run. The policy has to allow `script-src 'unsafe-inline' 'unsafe-eval' blob: data:`, `blob:` and `data:` for styles, images, fonts, media, workers and frames, and `connect-src ws://127.0.0.1:*` for the hoster. If members should be able to load public parts of a page straight from the site, it also needs `connect-src https:`; without it they come from the hoster. The shared page gets a stricter policy of its own on top.
 
 ## What happens in the room
 
@@ -73,7 +73,8 @@ import { share } from 'chronolog-browser/companion';
 
 const shared = await share({
   url: 'https://example.com',
-  keepIn: '/home/ada/.my-app/kept.json',   // optional: clean-ups and cookie choice, for the next time
+  browser: { name: 'firefox', headless: true },   // optional: chrome, chromium, firefox or safari
+  keepIn: '/home/ada/.my-app/kept.json',   // optional: clean-ups and settings, for the next time
 });
 console.log(shared.code, shared.port);   // to enter in the view
 await shared.close();

@@ -2,7 +2,7 @@
 
 Use one website together: look for a place to stay, find it on the map, go through a feed in a meeting. Everyone in a Chronolog room runs their own live copy of the page, so it is sharp, responds at once and costs far less data than a screen share. What people click and type is passed on and happens in every copy, and everyone sees where the others point. A session can be recorded and played back later, or leave no trace.
 
-It is a view inside another app, such as a call or a Chronolog OS Desktop, plus a small companion program on the computer of whoever shares.
+It is a view inside another app, such as a call or a Chronolog OS Desktop, plus a small companion program on the computer of whoever shares. The program loads the site in a real browser there: Chrome, Chromium, Firefox or Safari's engine.
 
 > Version 0.1 is not published to npm and has had no outside security review. Read [the limits](#limits) before you share an account that matters.
 
@@ -19,12 +19,27 @@ chronolog-browser share https://example.com
 
 Then open the shared browser in your call or Desktop, on the same computer, and enter the code the program prints. The view also puts the command together for you: name the site, and say whether your account there may be used. Share from Chrome or Edge. Firefox should work but is not tested, and Safari blocks the connection to the program.
 
+### The browser that loads the site
+
+The program opens a browser of its own on your computer, driven with [Playwright](https://playwright.dev), and leaves its window open while you share. Every request to the site comes from there, with that browser's own identity and cookies. Nothing is made up, and the browser does not hide that a program drives it.
+
+| `--browser` | What runs | Comes from |
+| --- | --- | --- |
+| `chrome` | The Google Chrome you have installed | [google.com/chrome](https://www.google.com/chrome/) |
+| `chromium` | Chromium | `npx playwright install chromium` |
+| `firefox` | Playwright's build of Firefox, not the one you have installed | `npx playwright install firefox` |
+| `safari` | WebKit, the engine of Safari, on any system. The Safari app itself cannot be driven this way | `npx playwright install webkit` |
+
+Without `--browser`, the first of these that is installed. If a site wants to check who is visiting, you are told, and can answer it in that window. `--headless` works without a window, but more sites turn such a browser away.
+
+### Options
+
 | You want to | Use |
 | --- | --- |
 | Use your login on a site | `--allow-creds https://example.com` with `--profile` or `--cdp` |
 | Let it be read there, never submitted | `--allow-creds https://example.com=read-only` |
-| Sign in in a window opened for this | `--profile` |
-| Use the Chrome you already have open | `--cdp`, after starting Chrome with remote debugging |
+| Sign in in the window that opens, and stay signed in | `--profile` |
+| Use the Chrome you already have open, with its sign-ins | `--cdp`, after starting Chrome with remote debugging |
 | Let others submit without asking you | `--no-write-approval` |
 | Share a site on your own network | `--allow-private-net` |
 | Pretty-print shared scripts so others can read them | `--readable` |
@@ -71,12 +86,12 @@ A recording is the page itself, not a video: it runs again in the same sandbox, 
 ## How it works
 
 ```
- site ⇄ companion ⇄ hoster's tab ⇄ (WebRTC) ⇄ everyone else's tab
-                          └──────── the room's log ────────┘
+ site ⇄ real browser ⇄ companion ⇄ hoster's tab ⇄ (WebRTC) ⇄ everyone else's tab
+                                         └──────── the room's log ────────┘
 ```
 
-1. **The companion loads the site** and rewrites its HTML, CSS and scripts so that they run in a sandbox. Each file goes to each person once.
-2. **Every copy is live.** It runs the site's own scripts and asks the site for data by itself. Its requests go through the hoster's computer. Copies that ask for the same thing within three seconds share one answer.
+1. **The companion loads the site in a real browser** on the hoster's computer. Pages are opened in a tab of it; what a page then asks for is asked for from a tab at the same address, so cookies and the rules between sites are the browser's own. The companion rewrites the HTML, CSS and scripts so that they run in a sandbox. Each file goes to each person once.
+2. **Every copy is live.** It runs the site's own scripts and asks the site for data by itself. Its requests go through the hoster's browser. Copies that ask for the same thing within three seconds share one answer, also from windows of different sizes.
 3. **Actions are shared.** Clicks, typing, drawing and navigation are anchored to page elements and put in one order for everyone: the room's log, or the hoster's tab when nothing is recorded. Letters also travel over the direct link while you type; a stretch of typing is one entry. Pointers and scrolling go over the direct link only, and into no log. Selecting text stays private.
 4. **A submission reaches the site once**, from the copy of whoever made it, and everyone gets that answer.
 5. **Someone who comes later** opens the same page, with the answers the hoster's copy got, and repeats the actions so far. After that their copy is live too.
@@ -97,16 +112,19 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 
 - **People** decides who may click and type and who may only watch.
 - **Submissions by others wait for you**: **Allow once**, **Always allow here** or **Deny**. This covers requests that may change something. A site that changes things on a plain GET request is not caught.
+- **Your upload** carries only what the others cannot get themselves. Their tabs load public scripts, styles, pictures and videos straight from the site; from you come the page, what your sign-in shows, and the small changes that make a script run here. The site then sees the others' internet addresses and which app they use; they are told so. If you do not want that, open **People** and switch off **Others load public parts of the page straight from the site**; it then stays off for the next time, and everything goes through your upload.
 - **Passwords and card fields** are never sent or logged, and only the hoster can fill them in.
 - **Where you are signed in**, others get only what your own copy asked for too, and parts of their page can stay empty. Under **People** you can let their copies load from a site with your account. Their pages then work fully, but someone who tampers with their copy could read anything that account can see there.
 
 ## Security
 
 - **The site is boxed in.** It runs in a sandboxed frame with no origin, no storage and no network access. It cannot see the app around it.
-- **Cookies stay with the companion.** Scripts see only cookies the site itself lets them read. Values of HttpOnly cookies are removed from answers.
-- **Private addresses are blocked**, also after redirects and DNS changes, unless you pass `--allow-private-net`.
+- **Cookies stay in the hoster's browser.** Scripts see only cookies the site itself lets them read. Values of HttpOnly cookies are removed from answers.
+- **Private addresses are blocked**, also after redirects and DNS changes, unless you pass `--allow-private-net`. The browser has no other way out than through this check. A Chrome used with `--cdp` does for the sites you lend: what it gets from a private address is withheld, but a redirect can still make it ask there.
+- **Only the hoster's computer talks to the site**, except for files that anyone can load: scripts, styles, pictures, fonts, sound and video. The others' tabs load those by themselves, unless the hoster switches that off. Scripts and styles have to be rewritten before they can run here, so for those the hoster sends the changes. The site's scripts still have no network access. The tabs send no cookies, take nothing from sites where the hoster is signed in, and use only what comes out exactly as the hoster has it. Anything else still comes from the hoster.
+- **Your sign-ins are used for the sites you name, and nowhere else.** Everything else loads signed out, apart from your profile.
 - **The companion listens on `127.0.0.1`** and needs the code. Ten wrong codes lock it, and the first page that pairs fixes which website may connect.
-- **Kept on the sharer's computer:** what was taken off each site, by anyone taking part, with its first words, and whether to refuse cookies. That is in `~/.chronolog-browser/kept.json`; delete the file to forget it all.
+- **Kept on the sharer's computer:** what was taken off each site, by anyone taking part, with its first words, whether to refuse cookies, and whether the others load public parts by themselves. That is in `~/.chronolog-browser/kept.json`; delete the file to forget it all.
 - **Members see what the page contains.** Do not open anything you would not show them.
 - **The log is permanent.** A recording holds addresses, clicks, typed text and everything the page showed. In a public room anyone can read it. Choose **Do not record** where that is not wanted.
 - **Kept out of recordings:** passwords and card fields, cookies of sites you are signed in to, and what a site answers to a submission once a password was typed on the page. What such a page shows afterwards is recorded.
@@ -116,9 +134,17 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 - **Half-typed text:** if someone clicks a button that reads a field while another person is still typing in it, what it reads can differ for a moment, until the copies settle on the agreed order.
 - **Not shared:** video position, zooming with two fingers on a touch screen, native drag and drop, and file uploads. Pointers do not show inside embedded pages.
 - **Maps** zoom by each copy's own clock. A copy that ends up a step off corrects itself, if the map writes its zoom into the address. Otherwise **Bring everyone here** puts it right.
-- **Real sites** differ, and change without notice. Tried with two people and no sign-in in December 2026: Google Maps, Airbnb (search and a listing), Booking.com (search results) and a Bluesky profile looked the same on both screens. They took 20 to 50 seconds to open for the person sharing, on a busy computer, and 5 to 18 more for the other. On Google Maps, small things around the map can differ, such as the traffic box. **OpenStreetMap does not work:** its servers refuse the map pictures, because the companion gives itself out as an ordinary browser.
+- **Real sites** differ, and change without notice. Tried in December 2026 with two people, no sign-in, and Chrome:
+
+  | | |
+  | --- | --- |
+  | The same on both screens | Airbnb, Booking, Google Maps, Google Flights, Google Hotels, YouTube, Bluesky, X |
+  | The same, behind the site's own sign-in window | Instagram, LinkedIn, Pinterest. Close the window or take it off with **Clean up**, or share with your sign-in |
+  | Do not work | TikTok profiles stay empty. Reddit, Vrbo, Expedia and Tripadvisor turn away browsers that a program drives |
+
 - **Answering a cookie box** may be a submission to the site. When someone else than the person sharing answers it, that waits to be allowed, and until then the box can come back. Better answer it while getting the page ready, or switch on **Refuse cookies**, which knows the usual buttons in English, German, French, Spanish, Portuguese, Italian and Dutch.
-- **Sites that check their visitors** run that check in the shared page, as in any browser. Some turn the page away, and then it cannot be shared.
+- **Sites that check their visitors** do so in the browser that loads them, or in the shared page. The companion lets such a check run and does nothing to get around it. Some sites turn the page away, and then it cannot be shared.
+- **Not quite like a visit by hand:** pictures and scripts are asked for by the browser's `fetch`, not by a tag, and embedded pages are opened as pages of their own. A strict site can notice.
 - **Following** goes by where things are on the page. Where a feed shows you other posts than me, it leads to the same spot, not the same post.
 - **Storage starts from the hoster's.** Copies open with the hoster's `localStorage` and `sessionStorage`. Later writes from the hoster's copy are kept for the next open. IndexedDB does not survive a reload.
 - **Recordings** stop taking in contents after 96 MB per page. A page that draws from the time or chance outside the usual browser functions can look different when played back.
@@ -133,12 +159,13 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 npm run typecheck
 npm run test:unit
 npm run test:e2e     # once before: npx playwright install chromium
+COMPANION=firefox npm test   # the site loads in chrome, chromium, firefox or safari
 npm run bench        # visits public websites
 ```
 
 | Path | Contents |
 | --- | --- |
-| `src/companion` | The program: requests, cookies, approvals, connections, the local bridge |
+| `src/companion` | The program: the browser it drives, who may ask for what, the local bridge |
 | `src/rewriter` | Makes HTML, CSS and scripts run in the sandbox |
 | `src/page` | What runs inside the page: its surroundings, noticing actions and repeating them |
 | `src/client` | The view: the room, direct links, copies, recording and playing back |

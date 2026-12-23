@@ -469,7 +469,7 @@ type Bag = Record<PropertyKey, any>
     /** Addresses whose rewritten copies are already here, for document.write which cannot wait. */
     const ready = new Map<string, string>()
     /** The local address of something on the site, or null when the site does not have it. */
-    const asset = (url: string, kind: 'raw' | 'script' | 'style'): Promise<string | null> => {
+    const asset = (url: string, kind: 'raw' | 'font' | 'script' | 'style'): Promise<string | null> => {
       if (kind === 'script' && cruftUrl(url)) return Promise.resolve(cruftScript)
       if (kind === 'style' && cruftUrl(url)) return Promise.resolve(URL.createObjectURL(new Blob([''], { type: 'text/css' })))
       if (kind === 'raw' && cruftPixel(url)) return Promise.resolve(null)
@@ -489,25 +489,29 @@ type Bag = Record<PropertyKey, any>
 
     define('__cb_url', (raw: unknown, base: string) => /^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(String(raw)) ? absolute(raw, base) : String(raw))
     const mapped = new Set<string>()
+    /** Gets a module with all it imports, and tells the browser where the copies are. */
+    const bringModule = async (url: string): Promise<string | null> => {
+      const m = await ask({ t: 'asset', url, kind: 'module', from: here.href })
+      keep(m.blobs ?? [])
+      const modules = (m.modules ?? {}) as Record<string, string>
+      const imports: Record<string, string> = {}
+      for (const [at, hash] of Object.entries(modules)) {
+        if (mapped.has(at)) continue
+        mapped.add(at)
+        imports[at] = local.get(hash)!
+      }
+      if (Object.keys(imports).length) {
+        const map = document.createElement('script')
+        map.type = 'importmap'
+        map.textContent = JSON.stringify({ imports })
+        document.head.append(map)
+        map.remove()
+      }
+      return local.get(modules[url]) ?? null
+    }
     define('__cb_import', async (spec: string, options?: { with?: { type?: string } }) => {
       if (options?.with?.type === 'json') return { default: await (await (win.fetch as typeof fetch)(spec)).json() }
-      if (isWeb(spec) && !mapped.has(spec)) {
-        const m = await ask({ t: 'asset', url: spec, kind: 'module', from: here.href })
-        keep(m.blobs ?? [])
-        const imports: Record<string, string> = {}
-        for (const [url, hash] of Object.entries((m.modules ?? {}) as Record<string, string>)) {
-          if (mapped.has(url)) continue
-          mapped.add(url)
-          imports[url] = local.get(hash)!
-        }
-        if (Object.keys(imports).length) {
-          const map = document.createElement('script')
-          map.type = 'importmap'
-          map.textContent = JSON.stringify({ imports })
-          document.head.append(map)
-          map.remove()
-        }
-      }
+      if (isWeb(spec) && !mapped.has(spec)) await bringModule(spec)
       return import(spec)
     })
     const metas = new Map<string, unknown>()
@@ -531,7 +535,7 @@ type Bag = Record<PropertyKey, any>
     const unneeded = (url: string): boolean => TELEMETRY.test(url) || cruftUrl(url) || cruftPixel(url)
     const streams = new Map<number, ReadableStreamDefaultController<Uint8Array>>()
 
-    async function request(url: string, method: string, headers: Record<string, string>, body: ArrayBuffer | null): Promise<Response> {
+    async function request(url: string, method: string, headers: Record<string, string>, body: ArrayBuffer | null, mode: string, credentials: string): Promise<Response> {
       if (unneeded(url)) return new Response(null, { status: 204 })
       const key = `${method} ${url} ${body ? digest(new Uint8Array(body)) : ''}`
       const n = catchingUp ? turns.get(key) ?? 0 : -1
@@ -541,16 +545,17 @@ type Bag = Record<PropertyKey, any>
       const answer = await new Promise<Message>(resolve => {
         pending.set(id, resolve)
         post({
-          t: 'fetch', id, url, method, headers, body, from: here.href, n, op: cause, mine,
+          t: 'fetch', id, url, method, headers, body, mode, credentials, view: [innerWidth, innerHeight], from: here.href, n, op: cause, mine,
           k: cause ? count(`${cause} ${method} ${url.split('?')[0]}`) : 0,
         }, body ? [body] : [])
       })
       if (answer.error) throw new TypeError('Failed to fetch')
+      if (answer.opaque) return Object.defineProperties(new Response(null), { status: { value: 0 }, ok: { value: false }, type: { value: 'opaque' } })
       const status = answer.status as number
       const empty = [101, 204, 205, 304].includes(status)
       const content = answer.stream ? new ReadableStream<Uint8Array>({ start: c => { streams.set(id, c) }, cancel: () => { streams.delete(id) } }) : empty ? null : answer.body
       const response = new Response(content, { status: status < 200 ? 502 : status, headers: answer.headers })
-      Object.defineProperty(response, 'url', { value: answer.url })
+      Object.defineProperty(response, 'url', { value: answer.url ?? url.split('#')[0] })
       return response
     }
 
@@ -566,7 +571,7 @@ type Bag = Record<PropertyKey, any>
       const signal = init?.signal ?? (input instanceof Request ? input.signal : null)
       signal?.throwIfAborted()
       const body = req.method === 'GET' || req.method === 'HEAD' ? null : await req.arrayBuffer()
-      const sent = within(cause, own, () => request(url.split('#')[0], req.method, Object.fromEntries(req.headers), body?.byteLength ? body : null))
+      const sent = within(cause, own, () => request(url.split('#')[0], req.method, Object.fromEntries(req.headers), body?.byteLength ? body : null, init?.mode ?? (input instanceof Request ? input.mode : 'cors'), req.credentials))
       if (!signal) return sent
       return Promise.race([sent, new Promise<never>((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true }))])
     }
@@ -616,7 +621,7 @@ type Bag = Record<PropertyKey, any>
         const turn = ++this.turn
         const { method, url } = this.call
         if (body instanceof Document) body = new XMLSerializer().serializeToString(body)
-        const sent = inSandbox(url) ? realFetch(url) : (win.fetch as typeof fetch)(url, { method, headers: this.sent, body: method === 'GET' || method === 'HEAD' ? null : body })
+        const sent = inSandbox(url) ? realFetch(url) : (win.fetch as typeof fetch)(url, { method, headers: this.sent, credentials: this.withCredentials ? 'include' : 'same-origin', body: method === 'GET' || method === 'HEAD' ? null : body })
         sent.then(async res => {
           const bytes = await res.arrayBuffer()
           if (turn !== this.turn) return
@@ -673,7 +678,7 @@ type Bag = Record<PropertyKey, any>
     win.XMLHttpRequest = SharedXHR
     void RealXHR
     navigator.sendBeacon = (url, data) => {
-      if (!unneeded(absolute(url))) void (win.fetch as typeof fetch)(url, { method: 'POST', body: data }).catch(() => {})
+      if (!unneeded(absolute(url))) void (win.fetch as typeof fetch)(url, { method: 'POST', body: data, mode: 'no-cors', credentials: 'include' }).catch(() => {})
       return true
     }
     win.EventSource = class extends EventTarget {
@@ -682,17 +687,19 @@ type Bag = Record<PropertyKey, any>
       static readonly CLOSED = 2
       readyState = 0
       readonly url: string
+      readonly withCredentials: boolean
       onopen: ((e: Event) => void) | null = null
       onmessage: ((e: Event) => void) | null = null
       onerror: ((e: Event) => void) | null = null
-      constructor(url: string | URL) {
+      constructor(url: string | URL, { withCredentials = false }: EventSourceInit = {}) {
         super()
         this.url = absolute(url)
+        this.withCredentials = withCredentials
         void this.pull()
       }
       private async pull(): Promise<void> {
         try {
-          const res = await (win.fetch as typeof fetch)(this.url, { headers: { accept: 'text/event-stream' } })
+          const res = await (win.fetch as typeof fetch)(this.url, { headers: { accept: 'text/event-stream' }, credentials: this.withCredentials ? 'include' : 'same-origin' })
           const reader = res.body!.pipeThrough(new TextDecoderStream() as never).getReader() as unknown as ReadableStreamDefaultReader<string>
           this.readyState = 1
           this.tell('onopen', new Event('open'))
@@ -817,7 +824,7 @@ type Bag = Record<PropertyKey, any>
             if (!script) return this.fail()
             const name = inSandbox(raw) ? here.href : absolute(raw)
             const prelude = `const u=new URL(${JSON.stringify(name)});self.__cb_self=self;self.__cb_loc=u;self.__cb_get=(o,k)=>o===self&&k==='location'?u:o[k];self.__cb_set=(o,k,v)=>o[k]=v;self.__cb_ref=(o,k)=>({get v(){return __cb_get(o,k)},set v(x){o[k]=x}});self.__cb_key=k=>k==='location'?'__cb_location':k;self.__cb_setLoc=v=>v;self.__cb_wrap=o=>o;self.__cb_rw=c=>typeof c==='string'?c.replace(/\\b(?:window|document|self|globalThis)\\s*\\.\\s*location\\b/g,m=>'__cb_get('+m.slice(0,m.indexOf('.'))+',"location")').replace(/\\blocation\\.(href|origin|protocol|host|hostname|port|pathname|search|hash|assign|replace|reload|toString)\\b/g,'__cb_loc.$1'):c;self.__cb_Function=function(...a){if(a.length)a[a.length-1]=self.__cb_rw(String(a[a.length-1]));return Function(...a)};self.__cb_frame=v=>v;self.__cb_origin=v=>v;self.__cb_url=(s,b)=>new URL(s,b).href;self.__cb_import=s=>import(s);self.__cb_meta=url=>({url});const files=${JSON.stringify(files)};self.__cb_importScripts=(...us)=>importScripts(...us.map(x=>files[x]||x));for(const k of ['location','top','parent'])Object.defineProperty(Object.prototype,'__cb_'+k,{configurable:true,get(){return __cb_get(this,k)},set(v){this[k]=v}});`
-              + `let n=0;const w=new Map();self.fetch=async(i,o={})=>{const r=new Request(typeof i==='object'&&i.url?i:new URL(i,u),o);const id=++n;const body=['GET','HEAD'].includes(r.method)?null:await r.arrayBuffer();postMessage({__cb:'fetch',id,url:r.url,method:r.method,headers:[...r.headers],body});const a=await new Promise(f=>w.set(id,f));if(!a.status)throw new TypeError('Failed to fetch');return new Response([204,304].includes(a.status)?null:a.body,{status:a.status,headers:a.headers})};addEventListener('message',e=>{if(e.data&&e.data.__cb==='reply'){e.stopImmediatePropagation();w.get(e.data.id)?.(e.data);w.delete(e.data.id)}});`
+              + `let n=0;const w=new Map();self.fetch=async(i,o={})=>{const r=new Request(typeof i==='object'&&i.url?i:new URL(i,u),o);const id=++n;const body=['GET','HEAD'].includes(r.method)?null:await r.arrayBuffer();postMessage({__cb:'fetch',id,url:r.url,method:r.method,headers:[...r.headers],body,mode:o.mode||(typeof i==='object'&&i.mode)||'cors',credentials:r.credentials});const a=await new Promise(f=>w.set(id,f));if(!a.status)throw new TypeError('Failed to fetch');return new Response([204,304].includes(a.status)?null:a.body,{status:a.status,headers:a.headers})};addEventListener('message',e=>{if(e.data&&e.data.__cb==='reply'){e.stopImmediatePropagation();w.get(e.data.id)?.(e.data);w.delete(e.data.id)}});`
             const body = module ? `${prelude}\nimport(${JSON.stringify(script)});` : `${prelude}\nimportScripts(${JSON.stringify(script)});`
             this.real = new RealWorker(URL.createObjectURL(new Blob([body], { type: 'text/javascript' })), { name: options?.name })
             this.real.onmessage = e => {
@@ -895,9 +902,9 @@ type Bag = Record<PropertyKey, any>
           }
           void boot()
         }
-        private async serve({ id, url, method, headers, body }: Message): Promise<void> {
+        private async serve({ id, url, method, headers, body, mode, credentials }: Message): Promise<void> {
           try {
-            const res = await request(url, method, Object.fromEntries(headers), body)
+            const res = await request(url, method, Object.fromEntries(headers), body, mode, credentials)
             const bytes = await res.arrayBuffer()
             this.real?.postMessage({ __cb: 'reply', id, status: res.status, headers: [...res.headers], body: bytes }, [bytes])
           } catch { this.real?.postMessage({ __cb: 'reply', id, status: 0 }) }
@@ -1023,6 +1030,7 @@ type Bag = Record<PropertyKey, any>
     function bring(el: HTMLScriptElement | HTMLLinkElement, name: 'src' | 'href', raw: string): void {
       const url = absolute(raw)
       remember(el, name, raw)
+      if (isWeb(url)) setNow(el, 'data-cb-url', url)
       const isScript = el instanceof HTMLScriptElement
       if (isScript && cruftUrl(url)) {
         setNow(el, name, cruftScript)
@@ -1054,7 +1062,7 @@ type Bag = Record<PropertyKey, any>
       const own = mine
       const module = isScript && el.type === 'module'
       const got = module
-        ? (cruftUrl(url) ? Promise.resolve(cruftScript) : ask({ t: 'asset', url, kind: 'module', from: here.href }).then(m => { keep(m.blobs ?? []); return local.get(m.modules?.[url]) ?? null }))
+        ? (cruftUrl(url) ? Promise.resolve(cruftScript) : bringModule(url))
         : asset(url, isScript ? 'script' : 'style')
       const before = inOrder
       const ready = got.then(async found => {
@@ -1201,6 +1209,8 @@ type Bag = Record<PropertyKey, any>
 
     /** Takes over an attribute that would load something; false leaves it to the browser. */
     function takeOver(el: Element, name: string, value: string): boolean {
+      // The sum of the file as the site has it, not of the copy that runs here.
+      if (name === 'integrity') return remember(el, name, value), true
       if (el instanceof HTMLScriptElement) return name === 'src' && (bring(el, 'src', value), true)
       if (el instanceof HTMLLinkElement) return name === 'href' && isWeb(absolute(value)) && (bring(el, 'href', value), true)
       if (el instanceof HTMLImageElement && name === 'src') {
@@ -1224,6 +1234,16 @@ type Bag = Record<PropertyKey, any>
       }
       return false
     }
+    // Sites also look for their own scripts and pictures by address, where here the copy's is.
+    const byAddress = /\[\s*(?:src|href)\s*([*^$]?=)\s*("[^"]*"|'[^']*'|[\w-]+)\s*\]/gi
+    const asWritten = (selector: unknown): string => String(selector).replace(byAddress, (all: string, how: string, value: string) =>
+      `:is(${all},[data-cb-url${how === '=' && !/^["']?https?:/i.test(value) ? '$=' : how}${value}])`)
+    for (const { prototype } of [Document, DocumentFragment, Element]) {
+      for (const name of ['querySelector', 'querySelectorAll', 'matches', 'closest'] as const) {
+        const real = (prototype as unknown as Bag)[name]
+        if (real) (prototype as unknown as Bag)[name] = function (this: ParentNode, selector: unknown) { return apply(real, this, [asWritten(selector)]) }
+      }
+    }
     Element.prototype.setAttribute = function (name: string, value: string): void {
       if (!takeOver(this, String(name).toLowerCase(), String(value))) apply(realSet, this, [name, value])
     }
@@ -1245,6 +1265,11 @@ type Bag = Record<PropertyKey, any>
       [HTMLScriptElement, 'src'], [HTMLLinkElement, 'href'], [HTMLImageElement, 'src'], [HTMLIFrameElement, 'src'], [HTMLIFrameElement, 'srcdoc'],
       [HTMLMediaElement, 'src'], [HTMLSourceElement, 'src'], [HTMLVideoElement, 'poster'],
     ] as const) property(proto.prototype, name)
+    for (const { prototype } of [HTMLScriptElement, HTMLLinkElement]) {
+      Object.defineProperty(prototype, 'integrity', {
+        configurable: true, enumerable: true, get(this: Element) { return kept(this, 'integrity') ?? '' }, set(this: Element, value: unknown) { remember(this, 'integrity', String(value)) },
+      })
+    }
     // Every frame in the sandbox has an origin of its own, so a site cannot reach into the blank ones
     // it makes for itself. It gets a stand-in: this window, with a document to write to.
     const standIns = new WeakMap<HTMLIFrameElement, Bag>()
@@ -1292,6 +1317,8 @@ type Bag = Record<PropertyKey, any>
     // What the sandbox refused is what the page really uses: the variant of a picture the browser
     // picked, the fonts and backgrounds its styles need. Those are fetched, and nothing else.
     const refusedStyles = new Set<string>()
+    /** Addresses the site has nothing at: asking again is no use. */
+    const missing = new Set<string>()
     let patching = 0
     /** How long the last look through all styles took: the next waits in proportion. */
     let patchCost = 0
@@ -1299,7 +1326,7 @@ type Bag = Record<PropertyKey, any>
     const onRefused = (event: SecurityPolicyViolationEvent): void => {
       event.stopImmediatePropagation()
       const url = event.blockedURI
-      if (!isWeb(url) || !/^(?:img|font)-src/.test(event.effectiveDirective) || refusedStyles.has(url)) return
+      if (!isWeb(url) || !/^(?:img|font)-src/.test(event.effectiveDirective) || refusedStyles.has(url) || missing.has(url)) return
       if (event.effectiveDirective === 'font-src') {
         clearTimeout(reading)
         reading = realSetTimeout(() => { readFontRules(); lookForFonts() }, 20) as unknown as number
@@ -1308,7 +1335,6 @@ type Bag = Record<PropertyKey, any>
       refusedStyles.add(url)
       patching ||= realSetTimeout(patchStyles, Math.max(30, patchCost * 5)) as unknown as number
     }
-    const patched = new Set<string>()
     // Fonts, from styles or scripts. When one is refused the browser tries every other weight and
     // format of the family, so what it asked for says little: text on the page decides instead.
     interface Web { face: FontFace; family: string; weight: [number, number]; slanted: boolean; ranges: number[][]; swap(): Promise<void>; state: string }
@@ -1334,7 +1360,7 @@ type Bag = Record<PropertyKey, any>
         swap: () => ready ??= (async () => {
           entry.state = 'loading'
           try {
-            const found = await asset(url, 'raw')
+            const found = await asset(url, 'font')
             if (!found) throw new DOMException('A network error occurred.', 'NetworkError')
             const { weight, style, stretch, unicodeRange, featureSettings, display } = face
             const real = new RealFontFace(name, await (await realFetch(found)).arrayBuffer(), { weight, style, stretch, unicodeRange, featureSettings, display })
@@ -1450,7 +1476,9 @@ type Bag = Record<PropertyKey, any>
       patchCost = Math.min(200, performance.now() - began)
     }
     function patchRefused(): void {
-      const urls = [...refusedStyles].filter(u => !patched.has(u))
+      // One that is refused again is in use again: a list drawn anew, say.
+      const urls = [...refusedStyles]
+      refusedStyles.clear()
       if (!urls.length) return
       const uses = new Map<string, CSSStyleRule[]>()
       const visit = (rules: CSSRuleList): void => {
@@ -1473,13 +1501,9 @@ type Bag = Record<PropertyKey, any>
       for (const url of urls) {
         const rules = [...uses].filter(([u]) => u.split('#')[0] === url).flatMap(([u, list]) => list.map(rule => ({ u, rule })))
         const inline = roots.flatMap(r => [...r.querySelectorAll<HTMLElement>('[style*="url("]')]).filter(el => el.style.cssText.includes(url))
-        if (!rules.length && !inline.length) {
-          refusedStyles.delete(url) // an <img>, handled by its own error
-          continue
-        }
-        patched.add(url)
+        if (!rules.length && !inline.length) continue // an <img>, handled by its own error
         void asset(url, 'raw').then(found => {
-          if (!found) return
+          if (!found) return void missing.add(url)
           const swap = (style: CSSStyleDeclaration): void => {
             for (const name of [...style]) {
               const value = style.getPropertyValue(name)
@@ -1681,13 +1705,13 @@ type Bag = Record<PropertyKey, any>
     const textOf = (el: HTMLElement): string => (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : el.textContent ?? '')
 
     // One entry per stretch of typing. Letters go to the others at once; the log gets the result.
-    interface Edit { id: string; el: HTMLElement; at: Anchor; base: string; /** How much of the log this copy had. */ seen: number; timer: number; since: number }
+    interface Edit { id: string; el: HTMLElement; at: Anchor; base: string; /** The same without what others are still typing: their letters come with their own entries. */ agreed: string; /** How much of the log this copy had. */ seen: number; timer: number; since: number }
     let edit: Edit | null = null
     const before = new WeakMap<HTMLElement, string>()
     const PAUSE_MS = 900
     let latest = 0
     const MAX_BASE = 500
-    const basis = (e: Edit): { base?: string; seen: number } => ({ seen: e.seen, ...(e.base.length <= MAX_BASE ? { base: e.base } : {}) })
+    const basis = (e: Edit): { base?: string; seen: number } => ({ seen: e.seen, ...(e.agreed.length <= MAX_BASE ? { base: e.agreed } : {}) })
     const LONGEST_MS = 15_000
     const change = (e: Edit): { pos: number; cut: number; text: string } => {
       const value = textOf(e.el)
@@ -1791,7 +1815,8 @@ type Bag = Record<PropertyKey, any>
       if (secret(el) || (el.isContentEditable && el.querySelector(secretText))) return post({ t: 'secret', url: here.href })
       if (edit?.el !== el) {
         finish()
-        edit = { id: newId(), el, at: anchorOf(el), base: before.get(el) ?? '', seen: latest, timer: 0, since: performance.now() }
+        const base = before.get(el) ?? ''
+        edit = { id: newId(), el, at: anchorOf(el), base, agreed: agreedIn(el, base), seen: latest, timer: 0, since: performance.now() }
       }
       const e = edit!
       causes(e.id)
@@ -2087,6 +2112,11 @@ type Bag = Record<PropertyKey, any>
     }
     const ACTS = 'a,button,input,select,textarea,summary,label,[role],[onclick],[tabindex],[contenteditable]'
     let clickHandlers = 0
+    /** Handlers set as a property (`el.onclick = …`), which nobody hears of. */
+    const handled = (el: Element, ...names: Array<'onclick' | 'onmousedown' | 'onmouseup' | 'onpointerdown' | 'onpointerup' | 'onkeydown' | 'onkeyup' | 'onkeypress'>): Element | null => {
+      for (let at: Element | null = el; at; at = at.parentElement ?? (at.getRootNode() as ShadowRoot).host ?? null) if (names.some(n => (at as HTMLElement)[n])) return at
+      return names.some(n => document[n] || window[n]) ? document.documentElement : null
+    }
     const onClick = (event: Event): void => {
       if (replaying || !event.isTrusted) return
       const e = event as MouseEvent
@@ -2107,7 +2137,7 @@ type Bag = Record<PropertyKey, any>
       const [x, y] = spotIn(e, box, px)
       // From the keyboard a click has no place.
       const tell = (): void => say('op', { opId, kind: 'click', at, ...(e.detail ? { x, y, ...(px ? { px } : {}) } : {}) })
-      if (acts || clickHandlers) return tell()
+      if (acts || clickHandlers || handled(el, 'onclick', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup')) return tell()
       // A click on bare text matters only if something came of it.
       const seen = changes
       realSetTimeout(() => { if (changes !== seen) tell() }, 60)
@@ -2121,7 +2151,7 @@ type Bag = Record<PropertyKey, any>
       const inField = editable(el)
       const mods = (e.ctrlKey ? 1 : 0) | (e.metaKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.altKey ? 8 : 0)
       const strong = e.key === 'Enter' || e.key === 'Escape'
-      if (!strong && !keyHandlers) return
+      if (!strong && !keyHandlers && !handled(el, 'onkeydown', 'onkeyup', 'onkeypress')) return
       if (strong || (inField && (mods & 11 || e.key.length > 1))) finish()
       const opId = newId()
       const at = el === document.body || el === document.documentElement ? null : anchorOf(el)
@@ -2195,6 +2225,13 @@ type Bag = Record<PropertyKey, any>
       // The page itself changed the text meanwhile: that is the new beginning.
       if (!f || f.last !== now) fields.set(el, f = { start: now, result: now, last: now, changes: new Map(), moved: false })
       return f
+    }
+    /** What of `now` is in the log, or this person's own. */
+    const agreedIn = (el: HTMLElement, now: string): string => {
+      const f = fields.get(el)
+      if (!f || f.last !== now || f.result !== now) return now
+      const all = ordered(f)
+      return all.some(c => c.draft) ? applied(f.start, all.filter(c => !c.draft)) : now
     }
     const keepChange = (el: HTMLElement, f: Field, id: string, c: Change): void => {
       f.changes.set(id, c)

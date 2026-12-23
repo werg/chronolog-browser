@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { questionOf } from '../../src/shared/requests.js'
+import { questionOf, nearest, sameButWindow } from '../../src/shared/requests.js'
 import { alike } from '../../src/shared/alike.js'
 
 const key = (url: string, body: unknown): string => questionOf({ t: 'fetch', url, method: 'POST' }, new TextEncoder().encode(JSON.stringify(body))).key
@@ -20,4 +20,25 @@ test('copies are alike when most lines are there and nothing more lies over them
   assert.equal(alike({ lines, over: [] }, { lines: lines.slice(0, 3), over: [] }), false)
   assert.equal(alike({ lines, over: [] }, { lines, over: ['Sign in, save money'] }), false)
   assert.equal(alike({ lines, over: ['Menu'] }, { lines, over: [] }), true)
+})
+
+test('a submission that a page repeats is found again, though its ids differ', () => {
+  const sent = ['routes=/a/&__req=1&__s=x1', 'routes=/b/&__req=2&__s=x1', 'routes=/c/&__req=3&__s=x1']
+  assert.equal(nearest('routes=/b/&__req=7&__s=q9', sent), 1)
+  assert.equal(nearest(sent[2], sent), 2)
+  assert.equal(nearest('{"other":1}', sent), 0)
+  assert.equal(nearest('a', []), -1)
+})
+
+test('the same question from a window of another size', () => {
+  const [ada, bob] = [[1200, 617], [1200, 623]]
+  const same = (a: string, b: string, views = [ada, bob]): boolean => sameButWindow({ text: a, view: views[0] }, { text: b, view: views[1] })
+  // Google Maps' search, shortened
+  assert.ok(same('/search?tbm=map&pb=!1d16435.322239129182!2d8.66163065!2m2!1i1200!2i617!2m2!1i1200!2i597&psi=IOEra5.1798037799329.1', '/search?tbm=map&pb=!1d16595.14709072525!2d8.66163065!2m2!1i1200!2i623!2m2!1i1200!2i603&psi=IOEra5.1798037798541.1'))
+  assert.ok(same('/ads?w=1200&h=617', '/ads?w=1200&h=623'))
+  assert.ok(!same('/ads?w=1200&h=617&page=1', '/ads?w=1200&h=623&page=2'), 'another page of results')
+  assert.ok(!same('/tile?z=10&x=487&y=388', '/tile?z=10&x=493&y=388'), 'a map tile that happens to be as far off')
+  assert.ok(!same('/near?at=38.7214', '/near?at=38.7502'), 'another place')
+  assert.ok(!same('/ads?w=1200&h=617&for=ada', '/ads?w=1200&h=623&for=bob'))
+  assert.ok(!same('/feed?before=1798037799329', '/feed?before=1798030000000'), 'an older part of a feed')
 })

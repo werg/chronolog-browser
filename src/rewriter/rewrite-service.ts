@@ -16,7 +16,8 @@ export class RewriteService {
 
   constructor(private readonly size = 2, private readonly unminify = false) {}
 
-  rewrite(code: string, options: RewriteJsOptions): Promise<RewriteJsResult> {
+  /** `changes`: also what was done to it. */
+  rewrite(code: string, options: RewriteJsOptions, changes = false): Promise<RewriteJsResult> {
     const relaxed = relaxWallFlags(code)
     const fallback: RewriteJsResult = { code: relaxed, changed: relaxed !== code, parseFailed: true, imports: [] }
     if (this.closed) return Promise.resolve(fallback)
@@ -28,7 +29,7 @@ export class RewriteService {
       lane.jobs.set(id, { resolve, fallback })
       // Referenced only while a job is out, so an idle worker never keeps the process alive.
       lane.worker.ref()
-      lane.worker.postMessage({ id, code, options, unminify: this.unminify })
+      lane.worker.postMessage({ id, code, options, unminify: this.unminify, changes: changes && !this.unminify })
     })
   }
 

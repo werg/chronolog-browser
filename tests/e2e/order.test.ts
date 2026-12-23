@@ -100,3 +100,30 @@ test('sharing starts and works in a room that never stops changing', { timeout: 
   await ada.getByRole('button', { name: 'Stop sharing' }).click()
   await ada.getByRole('heading', { name: 'Share a browser with everyone here' }).waitFor({ timeout: 10_000 })
 })
+
+test('letters typed while someone else is typing in the same field are there once', { timeout: 80_000 }, async (t: TestContext) => {
+  const site = await startSite()
+  t.after(() => site.close())
+  const room = await openRoom({ site: site.url })
+  t.after(() => room.close())
+  const [ada, bob] = await Promise.all([room.open('Ada'), room.open('Bob')])
+  await room.linked(ada, bob)
+  await room.pair(ada)
+  const field = (page: Page) => frameOf(page).locator('#name')
+  for (const page of [ada, bob]) await frameOf(page).locator('#socket').getByText('echo hi').waitFor({ timeout: 20_000 })
+  await field(ada).focus()
+  await field(bob).pressSequentially('b')
+  await until(async () => (await field(ada).inputValue()) === 'b', 'the first letter')
+  // Ada is done while Bob is still in the middle of it.
+  await Promise.all([field(ada).pressSequentially('aa', { delay: 100 }), field(bob).pressSequentially('cccccccccc', { delay: 200 })])
+  await until(async () => {
+    const [one, other] = await Promise.all([ada, bob].map(p => field(p).inputValue()))
+    if ([...one].sort().join('') !== 'aabcccccccccc' || one !== other) throw new Error(`${one} / ${other}`)
+    return true
+  }, 'every letter once, and the same for both', 12_000)
+  // Someone who comes now repeats it from the log.
+  const cy = await room.open('Cy')
+  await until(async () => (await field(cy).inputValue()) !== '', 'repeated', 20_000)
+  await cy.waitForTimeout(1000)
+  assert.equal(await field(cy).inputValue(), await field(ada).inputValue())
+})
