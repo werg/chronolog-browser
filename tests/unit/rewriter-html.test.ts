@@ -28,9 +28,9 @@ test('policies, hints and automatic loads leave the markup', () => {
 
 test('javascript: addresses and handlers are rewritten, plain text is not', () => {
   const out = render(`<a href="javascript:void(location.href='/x%20y')">j</a><button onclick="location.href = &quot;/h&quot;">h</button><button onclick="eval('x')">e</button>`)
-  assert.ok(out.includes('javascript:void(globalThis.__cb_loc.href='), out)
-  assert.ok(out.includes('onclick="globalThis.__cb_loc.href = &quot;/h&quot;"'), out)
-  assert.ok(out.includes('onclick="eval(globalThis.__cb_rw(\'x\'))"'), out)
+  assert.ok(out.includes('javascript:void(__cb_loc.href='), out)
+  assert.ok(out.includes('onclick="__cb_loc.href = &quot;/h&quot;"'), out)
+  assert.ok(out.includes('onclick="eval(__cb_rw(\'x\'))"'), out)
   const inert = `<!-- <img src="/c"> <script>location</script> --><title><a href="/t"></title><textarea><img src="/ta"></textarea><script type="application/json">{"u":"<a href='/j'>"}</script>`
   assert.equal(render(inert), inert)
 })
@@ -126,7 +126,8 @@ test('tracking, ads and nomodule bundles leave the shared page; app scripts stay
   assert.equal(isCruftUrl('https://challenges.cloudflare.com/turnstile/v0/api.js'), true)
   assert.equal(isCruftUrl('https://cdn.optimizely.com/js/123.js'), true)
   assert.equal(isCruftUrl('https://www.lemonde.fr/_fs-ch-1T1wmsGaOgGaSxcX/assets/init.js'), true)
-  assert.equal(isCruftUrl('https://www.booking.com/__challenge_h78IRKX3kpQxScCExxShBNwRUlb/d8c14d4960ca/a18a4859af9c/challenge.js'), true)
+  // A site that checks its visitors first is nothing but this until it has run.
+  assert.equal(isCruftUrl('https://www.booking.com/__challenge_h78IRKX3kpQxScCExxShBNwRUlb/d8c14d4960ca/a18a4859af9c/challenge.js'), false)
   assert.equal(isCruftUrl('https://maps.googleapis.com/maps/api/js'), false)
   assert.equal(isCruftUrl('https://www.youtube.com/iframe_api'), false)
   assert.equal(isCruftUrl('https://sf16-website-login.neutral.tiktokcdn-eu.com/obj/tiktok/webapp/main/js/npm-dp-byted-tea-sdk-oversea.f4e273c4.js'), true)
@@ -236,8 +237,8 @@ test('scripts are rewritten off the main thread, however deeply nested', async t
   const [plain, deep, broken] = await Promise.all([
     service.rewrite('location.href', {}), service.rewrite(`if (a) {} ${'else if (a) {} '.repeat(20_000)} else location.reload()`, {}), service.rewrite('location (', {}),
   ])
-  assert.equal(plain.code, 'globalThis.__cb_loc.href')
-  assert.ok(deep.code.endsWith('else globalThis.__cb_loc.reload()'))
+  assert.equal(plain.code, '__cb_loc.href')
+  assert.ok(deep.code.endsWith('else __cb_loc.reload()'))
   assert.deepEqual([broken.code, broken.parseFailed], ['location (', true])
 })
 
@@ -246,13 +247,13 @@ test('readable mode pretty-prints a minified script before rewriting it', async 
   t.after(() => service.close())
   const { code } = await service.rewrite('var a=!0;location.href=a? "/x":"/y"', {})
   assert.match(code, /var a = true/)
-  assert.match(code, /globalThis\.__cb_loc\.href/)
+  assert.match(code, /__cb_loc\.href/)
 })
 
 test('readable HTML rewrite pretty-prints inline scripts', () => {
   const { html } = rewriteHtml('<script>var a=!0;location.href</script>', URL_, { unminify: unminifyJs })
   assert.match(html, /var a = true/)
-  assert.match(html, /globalThis\.__cb_loc\.href/)
+  assert.match(html, /__cb_loc\.href/)
   const fast = rewriteHtml('<script>var a=!0;location.href</script>', URL_).html
   assert.match(fast, /var a=!0/)
 })
@@ -260,6 +261,6 @@ test('readable HTML rewrite pretty-prints inline scripts', () => {
 test('markup written later keeps absolute script addresses', () => {
   const { html } = rewriteHtml('<script src="/p.js"><\/script><script>location.href</script>', URL_, { embed: false })
   assert.ok(html.includes(`src="${at('/p.js')}"`), html)
-  assert.ok(html.includes('globalThis.__cb_loc.href'), html)
+  assert.ok(html.includes('__cb_loc.href'), html)
   assert.equal(html.includes('cbres:'), false)
 })

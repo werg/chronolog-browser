@@ -51,6 +51,7 @@ test('actions belong to a page, count once and stay in order', () => {
   assert.equal(r.ops('p1', 2).length, 1)
   assert.equal(r.do('ada', 'op', { ...click('o4'), text: 'x'.repeat(70_000) }), 'browser:too_large')
   assert.equal(r.do('ada', 'op', { ...click('o4'), kind: 'format-disk' }), 'browser:invalid_op')
+  assert.equal(r.do('ada', 'op', { ...click('o5'), kind: 'wheel', path: [0, 100, 0] }), 'ok')
   r.do('ada', 'page', { id: 'p2', url: 'u2' })
   assert.equal(r.do('ada', 'op', click('o5')), 'browser:stale_page')
   assert.deepEqual(r.ops('p2'), [])

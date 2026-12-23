@@ -4,6 +4,8 @@
 //
 // Runtime hooks the output depends on (provided by the preload and its worker bootstrap):
 //   __cb_loc                     virtual location
+//   __cb_self                    the global object. All of these are called by their bare names: a site may
+//                                replace `globalThis` or `self`, and some do
 //   __cb_get / __cb_set          member read / write on `.location`, `.top`, `.parent`, dynamic keys
 //   __cb_ref(obj, key).v         the same, for compound, update and destructuring targets
 //   __cb_key(key)                renames a key inside optional chains, where a call would break
@@ -63,7 +65,7 @@ const flatBinaryChains = (Base: typeof acorn.Parser): typeof acorn.Parser => {
 
 const Parser = acorn.Parser.extend(flatBinaryChains)
 
-function parseJs(code: string, preferModule: boolean, comments?: Array<{ start: number; end: number; block: boolean; text: string }>): { ast: acorn.Program | null; stackExceeded: boolean } {
+function parseJs(code: string, preferModule: boolean, comments?: Comment[]): { ast: acorn.Program | null; stackExceeded: boolean } {
   const attempts: ReadonlyArray<'module' | 'script'> = preferModule ? ['module', 'script'] : ['script', 'module']
   let stackExceeded = false
   for (const sourceType of attempts) {
@@ -86,20 +88,10 @@ function parseJs(code: string, preferModule: boolean, comments?: Array<{ start: 
   return { ast: null, stackExceeded }
 }
 
+interface Comment { start: number; end: number; block: boolean; text: string }
+const withoutMaps = (code: string): string => code.replace(/^[ \t]*\/\/[#@][ \t]*sourceMappingURL=.*$/gm, '')
 /** Comments are not UX. A space or newline stays so tokens and ASI keep their meaning. */
-function stripJsComments(code: string, comments: Array<{ start: number; end: number; block: boolean; text: string }>): string {
-  if (!comments.length) return code.replace(/^[ \t]*\/\/[#@][ \t]*sourceMappingURL=.*$/gm, '')
-  const out: string[] = []
-  let copied = 0
-  for (const comment of comments) {
-    if (comment.start < copied) continue
-    out.push(code.slice(copied, comment.start))
-    out.push(comment.block ? (/\n|\r|\u2028|\u2029/.test(comment.text) ? '\n' : ' ') : '')
-    copied = comment.end
-  }
-  out.push(code.slice(copied))
-  return out.join('').replace(/^[ \t]*\/\/[#@][ \t]*sourceMappingURL=.*$/gm, '')
-}
+const insteadOf = ({ block, text }: Comment): string => (!block ? '' : /\n|\r|\u2028|\u2029/.test(text) ? '\n' : ' ')
 
 // ---- Edit list ----
 const SUFFIX = 0
@@ -124,7 +116,7 @@ class Edits {
     this.list.push({ pos, end, kind, text, seq: this.list.length })
   }
 
-  // Keeps `return[a][k]` from becoming `returnglobalThis...`
+  // Keeps `return[a][k]` from becoming `return__cb_get(...`
   private padStart(pos: number, text: string): string {
     return pos > 0 && ID_CHAR.test(text[0] ?? '') && ID_CHAR.test(this.code[pos - 1]) ? ' ' + text : text
   }
@@ -294,13 +286,13 @@ const NUMERIC_BINARY = new Set(['-', '*', '/', '%', '**', '|', '&', '^', '<<', '
 const GLOBAL_OBJECT = new Set(['window', 'self', 'globalThis'])
 
 /** When the parser cannot read the file, still hide the addresses a sandbox would leak. */
-function fallbackRewrite(code: string): string {
+export function fallbackRewrite(code: string): string {
   return code
     .replace(/\b(?:window|document|self|globalThis)\s*\.\s*location\b/g, match => {
       const object = match.slice(0, match.indexOf('.')).trim()
-      return `globalThis.__cb_get(${object},"location")`
+      return `__cb_get(${object},"location")`
     })
-    .replace(/\blocation\.(href|origin|protocol|host|hostname|port|pathname|search|hash|assign|replace|reload|toString)\b/g, 'globalThis.__cb_loc.$1')
+    .replace(/\blocation\.(href|origin|protocol|host|hostname|port|pathname|search|hash|assign|replace|reload|toString)\b/g, '__cb_loc.$1')
 }
 
 function isGlobalObject(node: AnyNode): boolean {
@@ -354,8 +346,10 @@ function needsWrap(pattern: AnyNode): boolean {
   })
 }
 
-function transform(code: string, ast: acorn.Program, moduleBase: string, imports: string[], workerScripts: string[]): string | null {
+function transform(code: string, ast: acorn.Program, moduleBase: string, imports: string[], workerScripts: string[], comments: Comment[]): string | null {
   const edits = new Edits(code)
+  // In the same go: reading a large app once more only for these takes seconds.
+  for (const c of comments) edits.replace(c.start, c.end, insteadOf(c))
   const stack: Frame[] = []
   const chainMemo = new Map<AnyNode, boolean>()
 
@@ -436,7 +430,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
     if (node.optional || (ctx !== TARGET && inOptionalChain(node))) {
       if (ctx === DELETE) return passthrough()
       if (node.computed) {
-        edits.wrap(node.property, 'globalThis.__cb_key')
+        edits.wrap(node.property, '__cb_key')
         push(node.property, bound)
       } else {
         edits.replace(node.property.start, node.property.end, `__cb_${key}`)
@@ -445,7 +439,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
       return
     }
     if (ctx === CALLEE || ctx === DELETE) return passthrough()
-    const fn = ctx === TARGET ? 'globalThis.__cb_ref(' : 'globalThis.__cb_get('
+    const fn = ctx === TARGET ? '__cb_ref(' : '__cb_get('
     edits.prefix(node.start, inNew ? '(' + fn : fn)
     splitMember(node, bound, null)
     // splitMember replaced the closing token; close the call after it
@@ -459,10 +453,10 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
       edits.replace(
         node.start,
         node.end,
-        ctx === TARGET ? 'globalThis.__cb_ref(globalThis,"location").v' : 'globalThis.__cb_loc'
+        ctx === TARGET ? '__cb_ref(__cb_self,"location").v' : '__cb_loc'
       )
     } else if ((node.name === 'top' || node.name === 'parent') && ctx !== TARGET && !inNew) {
-      edits.wrap(node, 'globalThis.__cb_frame')
+      edits.wrap(node, '__cb_frame')
     }
   }
 
@@ -471,21 +465,21 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
     if (operator === '=') {
       if (left.type === 'Identifier' && left.name === 'location' && !(bound & LOCATION)) {
         const eq = skipTo(left.end)
-        edits.replace(node.start, afterSpace(eq + 1), 'globalThis.__cb_setLoc(')
+        edits.replace(node.start, afterSpace(eq + 1), '__cb_setLoc(')
         edits.suffix(node.end, ')')
         push(right, bound)
         return
       }
       if (left.type === 'MemberExpression' && guardedKey(left) !== null) {
-        if (left.start > node.start) edits.replace(node.start, left.start, 'globalThis.__cb_set(')
-        else edits.prefix(node.start, 'globalThis.__cb_set(')
+        if (left.start > node.start) edits.replace(node.start, left.start, '__cb_set(')
+        else edits.prefix(node.start, '__cb_set(')
         const eq = skipTo(left.end)
         splitMember(left, bound, afterSpace(eq + 1))
         edits.suffix(node.end, ')')
         push(right, bound)
         return
       }
-      if (left.type === 'ObjectPattern' && needsWrap(left)) edits.wrap(right, 'globalThis.__cb_wrap')
+      if (left.type === 'ObjectPattern' && needsWrap(left)) edits.wrap(right, '__cb_wrap')
     }
     push(right, bound)
     push(left, bound, TARGET)
@@ -504,25 +498,25 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
       origin.type !== 'ArrayExpression' &&
       !(origin.type === 'Literal' && (origin.value === '*' || origin.value === '/'))
     ) {
-      edits.wrap(origin, 'globalThis.__cb_origin')
+      edits.wrap(origin, '__cb_origin')
     }
     if (isEvalCallee(callee, bound) && args[0] && args[0].type !== 'SpreadElement') {
-      edits.wrap(args[0], 'globalThis.__cb_rw')
+      edits.wrap(args[0], '__cb_rw')
     }
     if (isFunctionCallee(callee, bound)) {
-      edits.replace(callee.start, callee.end, 'globalThis.__cb_Function')
+      edits.replace(callee.start, callee.end, '__cb_Function')
       pushAll(args, bound)
       return
     }
     if (isImportScriptsCallee(callee)) {
-      edits.replace(callee.start, callee.end, 'globalThis.__cb_importScripts')
+      edits.replace(callee.start, callee.end, '__cb_importScripts')
       for (const arg of args) {
         if (arg.type === 'Literal' && typeof arg.value === 'string') {
           const next = absoluteUrl(arg.value, moduleBase)
           if (/^https?:/i.test(next)) workerScripts.push(next)
           if (next !== arg.value) edits.replace(arg.start, arg.end, JSON.stringify(next))
         } else if (arg.type !== 'SpreadElement') {
-          edits.wrap(arg, 'globalThis.__cb_url', `,${JSON.stringify(moduleBase)}`)
+          edits.wrap(arg, '__cb_url', `,${JSON.stringify(moduleBase)}`)
         }
       }
       pushAll(args, bound)
@@ -538,7 +532,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
         callee.property.name === 'get' &&
         args.every(a => a.type !== 'SpreadElement')
       ) {
-        edits.replace(callee.start, callee.end, 'globalThis.__cb_get')
+        edits.replace(callee.start, callee.end, '__cb_get')
         pushAll(args, bound)
         return
       }
@@ -586,7 +580,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
       case 'DebuggerStatement':
         break
       case 'MetaProperty':
-        if (node.meta.name === 'import') edits.replace(node.start, node.end, `globalThis.__cb_meta(${JSON.stringify(moduleBase)})`)
+        if (node.meta.name === 'import') edits.replace(node.start, node.end, `__cb_meta(${JSON.stringify(moduleBase)})`)
         break
       case 'Program':
         pushAll(node.body, bound | hoistedBits(node.body) | lexicalBits(node.body))
@@ -648,7 +642,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
         break
       case 'VariableDeclarator':
         if (node.id.type === 'ObjectPattern' && node.init && needsWrap(node.id)) {
-          edits.wrap(node.init, 'globalThis.__cb_wrap')
+          edits.wrap(node.init, '__cb_wrap')
         }
         push(node.init, bound)
         push(node.id, bound, DECLARE)
@@ -708,7 +702,7 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
         pushAll(node.arguments, bound)
         if (isFunctionCallee(node.callee, bound)) {
           // __cb_Function returns a function, so `new` still yields it
-          edits.replace(node.callee.start, node.callee.end, 'globalThis.__cb_Function')
+          edits.replace(node.callee.start, node.callee.end, '__cb_Function')
         } else {
           push(node.callee, bound, READ, true)
         }
@@ -718,8 +712,8 @@ function transform(code: string, ast: acorn.Program, moduleBase: string, imports
         push(node.tag, bound, CALLEE, inNew)
         break
       case 'ImportExpression':
-        edits.replace(node.start, node.start + 6, 'globalThis.__cb_import')
-        edits.wrap(node.source, 'globalThis.__cb_url', `,${JSON.stringify(moduleBase)}`)
+        edits.replace(node.start, node.start + 6, '__cb_import')
+        edits.wrap(node.source, '__cb_url', `,${JSON.stringify(moduleBase)}`)
         // Dynamic imports load when the page asks; listing them would send every later chunk now.
         push(node.options, bound)
         push(node.source, bound)
@@ -762,23 +756,16 @@ export function rewriteJsDetailed(
   { baseUrl = 'https://example.invalid/', isModule = false }: RewriteJsOptions = {}
 ): RewriteJsResult {
   if (typeof code !== 'string' || !code.trim()) return { code, changed: false, parseFailed: false, imports: [] }
-  const comments: Array<{ start: number; end: number; block: boolean; text: string }> = []
+  const comments: Comment[] = []
   const { ast, stackExceeded } = parseJs(code, isModule, comments)
   if (!ast) {
-    const next = relaxWallFlags(fallbackRewrite(code).replace(/^[ \t]*\/\/[#@][ \t]*sourceMappingURL=.*$/gm, ''))
+    const next = relaxWallFlags(withoutMaps(fallbackRewrite(code)))
     return { code: next, changed: next !== code, parseFailed: true, imports: [], stackExceeded }
   }
   const imports: string[] = []
   const workerScripts: string[] = []
-  const rewritten = transform(code, ast, baseUrl, imports, workerScripts) ?? code
-  const next = relaxWallFlags(stripJsComments(rewritten, rewritten === code ? comments : parseComments(rewritten, isModule)))
+  const next = relaxWallFlags(withoutMaps(transform(code, ast, baseUrl, imports, workerScripts, comments) ?? code))
   return { code: next, changed: next !== code, parseFailed: false, imports, ...(workerScripts.length ? { workerScripts } : {}) }
-}
-
-function parseComments(code: string, preferModule: boolean): Array<{ start: number; end: number; block: boolean; text: string }> {
-  const comments: Array<{ start: number; end: number; block: boolean; text: string }> = []
-  parseJs(code, preferModule, comments)
-  return comments
 }
 
 /**

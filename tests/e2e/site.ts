@@ -7,6 +7,9 @@ export interface TestSite { url: string; counts: Record<string, number>; close()
 
 const page = (title: string, body: string): string => `<!doctype html><html><head><title>${title}</title><link rel="stylesheet" href="/style.css"></head><body>${body}</body></html>`
 
+/** A font with only a very wide A in it. */
+const WIDE_FONT = Buffer.from('AAEAAAAKAIAAAwAgT1MvMkUgSa0AAAEoAAAAYGNtYXAADACUAAABkAAAADRnbHlmTRZ3QAAAAcwAAAAwaGVhZDkNEnAAAACsAAAANmhoZWEOdgtXAAAA5AAAACRobXR4DhAAAAAAAYgAAAAIbG9jYQAYAAwAAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1lp1ZauAAAAfwAAABmcG9zdAADAAAAAAJkAAAAIAABAAAAAQAAhwIobV8PPPUAAwPoAAAAAOdRZ2oAAAAA51FnagAAAAALVAK8AAAAAwACAAAAAAAAAAEAAAMg/zgAAAu4AAAAZAtUAAEAAAAAAAAAAAAAAAAAAAACAAEAAAACAAQAAQAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwcIAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQQMgAAAAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAACWAAAC7gAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQf//AAAAQf///8AAAQAAAAAAAAAMABgAAAABAAAAAAH0ArwAAwAAMREhEQH0Arz9RAABAAAAAAtUArwAAwAAMREhEQtUArz9RAAAAAQANgABAAAAAAABAAkAAAABAAAAAAACAAcACQADAAEECQABABIAEAADAAEECQACAA4AIlRlc3QgV2lkZVJlZ3VsYXIAVABlAHMAdAAgAFcAaQBkAGUAUgBlAGcAdQBsAGEAcgAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'base64')
+
 const HOME = page('Home', `
 <script src="/analytics.js"></script>
 <script nomodule src="/old.js"></script>
@@ -69,7 +72,7 @@ export async function startSite(): Promise<TestSite> {
       const path = (req.url ?? '/').split('?')[0]
       const key = `${req.method} ${path}`
       counts[key] = (counts[key] ?? 0) + 1
-      const send = (type: string, body: string, headers: http.OutgoingHttpHeaders = {}): unknown => res.writeHead(200, { 'content-type': type, ...headers }).end(body)
+      const send = (type: string, body: string | Buffer, headers: http.OutgoingHttpHeaders = {}): unknown => res.writeHead(200, { 'content-type': type, ...headers }).end(body)
       if (path === '/') return send('text/html', HOME, { 'set-cookie': ['sid=http-only-secret; HttpOnly', 'theme=dark'], 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'self'; frame-ancestors 'none'" })
       if (path === '/analytics.js') return send('text/javascript', 'window.__tracked = 1')
       if (path === '/old.js') return send('text/javascript', 'window.__old = 1')
@@ -109,6 +112,61 @@ export async function startSite(): Promise<TestSite> {
         return setTimeout(() => res.write('data: tick 2\n\n'), 150)
       }
       if (path === '/next') return send('text/html', page('Next', `<h1>Next page</h1><p>${req.url}</p><a id="home" href="/">Home</a>`))
+      // What people look at together: a long feed, a list that scrolls by itself, and a map that zooms with the wheel
+      if (path === '/feed') return send('text/html', page('Feed', `<h1>Feed</h1>
+<div id="list" style="height:200px;overflow:auto">${Array.from({ length: 40 }, (_, i) => `<p id="row${i}" style="height:40px">Row ${i}</p>`).join('')}</div>
+${Array.from({ length: 30 }, (_, i) => `<article id="post${i}" style="height:${200 + (i % 3) * 120}px;border:1px solid">Post ${i} <button>Like</button></article>`).join('')}`))
+      if (path === '/graph') {
+        let body = ''
+        for await (const c of req) body += String(c)
+        const { operationName } = JSON.parse(body) as { operationName: string }
+        return send('text/plain', String(counts[operationName] = (counts[operationName] ?? 0) + 1))
+      }
+      if (path === '/moody') return send('text/html', page('Moody', Array.from({ length: 12 }, (_, i) => `<p>Room ${i}</p>`).join('')))
+      // A pop-up that takes its time, longer than a copy waits for what is not there
+      if (path === '/dawdle') return send('text/html', page('Dawdle', `<h1>Rooms</h1><p id="closed">0</p><script>setTimeout(() => { const d = document.createElement('div'); d.id = 'late-offer'; d.style = 'position:fixed;inset:80px;background:#fff'
+d.innerHTML = 'Sign in, save money <button id="dismiss">Close</button>'; document.body.append(d); d.lastChild.onclick = () => { d.remove(); document.getElementById('closed').textContent++ } }, 11000)</script>`))
+      // A pop-up that shows before its button works, as pages do that come ready-made from the server
+      if (path === '/early') return send('text/html', page('Early', `<h1>Rooms</h1><p id="closed">0</p><div id="early-offer" style="position:fixed;inset:80px;background:#fff">Sign in, save money <button id="dismiss">Close</button></div>
+<script>setTimeout(() => { document.getElementById('dismiss').onclick = e => { e.target.parentElement.remove(); document.getElementById('closed').textContent++ } }, 3500)</script>`))
+      // A map that loses a turn of the wheel where the window is small, and writes into the address how far in it is
+      if (path === '/steps') return send('text/html', page('Steps', `<div id="steps-map" style="width:100%;height:400px"><canvas style="width:100%;height:400px"></canvas></div><p id="zoom">13</p>
+<script>let z = 13, turns = 0
+document.querySelector('canvas').addEventListener('wheel', e => { e.preventDefault(); if (++turns === 2 && innerWidth < 1400) return; z -= Math.sign(e.deltaY); document.getElementById('zoom').textContent = z
+  setTimeout(() => history.replaceState(null, '', '/steps/@38.7213,-9.1393,' + z + 'z'), 200) }, { passive: false })</script>`))
+      // A map as wide as the window, that moves its drawing about while it zooms
+      if (path === '/atlas') return send('text/html', page('Atlas', `<div id="atlas-map" style="position:relative;width:100%;height:400px;overflow:hidden"><canvas style="position:absolute;left:-60px;top:-40px;width:calc(100% + 120px);height:480px"></canvas></div><p id="spots"></p>
+<script>const map = document.getElementById('atlas-map'), canvas = map.firstChild, spots = []
+canvas.addEventListener('wheel', e => { e.preventDefault(); const r = map.getBoundingClientRect(); spots.push(Math.round(e.clientX - r.left - r.width / 2) + ',' + Math.round(e.clientY - r.top - r.height / 2))
+  document.getElementById('spots').textContent = spots.join(' '); canvas.style.left = -10 - Math.random() * 90 + 'px'; canvas.style.top = -5 - Math.random() * 60 + 'px' }, { passive: false })</script>`))
+      // A cookie box whose answer is remembered, and a pop-up that comes back every time
+      if (path === '/welcome') return send('text/html', page('Welcome', `<h1>Rooms</h1><div id="cookies" hidden>We use cookies <button id="necessary">Only necessary</button></div>
+<div id="genius-modal" style="position:fixed;inset:80px;background:#fff">Sign in, save money <button id="close">Close</button></div><div id="promo-banner" style="position:fixed;bottom:0;width:100%;height:60px">Get our app</div><p id="seen"></p><p id="rates"></p><a id="on" href="/next?x=1">On</a><input id="search" aria-label="Search"><input id="pass" type="password">
+<script>const box = document.getElementById('cookies'), seen = document.getElementById('seen')
+box.hidden = document.cookie.includes('consent=1'); document.getElementById('necessary').onclick = () => { document.cookie = 'consent=1; path=/'; localStorage.lang = 'pt'; box.hidden = true }
+document.getElementById('close').onclick = e => e.target.parentElement.remove()
+seen.textContent = 'lang ' + localStorage.lang
+// Late, by itself, and two different things at one address
+const ask = name => fetch('/graph', { method: 'POST', body: JSON.stringify({ operationName: name, at: Math.random() }) }).then(r => r.text())
+setTimeout(async () => { const tax = ask('tax'); document.getElementById('rates').textContent = 'rate ' + await ask('rate') + ', tax ' + await tax }, 2500)</script>`))
+      if (path === '/wide.ttf') return send('font/ttf', WIDE_FONT)
+      if (path === '/look') return send('text/html', page('Look', `<style>@font-face{font-family:"Test Wide";src:url(/wide.ttf) format("truetype")} span{font:20px monospace}</style>
+<span id="styled" style="font-family:'Test Wide',monospace">AAAA</span><br><span id="scripted" style="font-family:'Script Wide',monospace">AAAA</span><p id="consent"></p>
+<script>document.fonts.add(new FontFace('Script Wide', 'url(/wide.ttf)'))
+document.getElementById('consent').textContent = 'cookieStore' in window ? 'cookieStore' : 'document.cookie'
+const box = document.createElement('div'); box.innerHTML = '<img id="late" src="//' + location.host + '/pic.svg" width="40" height="40">'
+setTimeout(() => document.body.append(box), 800)</script>`))
+      // As large sites are: a lot of elements at once, a script that takes the global name away, and a map that is put together differently each time
+      if (path === '/large') return send('text/html', page('Large', `<div id="many"></div><div id="layers"><div style="width:800px;height:400px"><canvas width="800" height="400"></canvas></div></div><p id="zoom">0</p><p id="where"></p>
+<script>window.globalThis = null
+const row = i => '<div class="card c' + i + '"><div class="inner"><span>Card ' + i + '</span> <b>text</b> <i>more</i></div></div>'
+document.getElementById('many').innerHTML = '<div style="height:20px;overflow:hidden">' + Array.from({ length: 5000 }, (_, i) => row(i)).join('') + '</div>'
+for (let i = 0; i < 3000; i++) { const el = document.createElement('p'); el.hidden = true; el.textContent = i; document.getElementById('many').append(el) }
+document.getElementById('where').textContent = window.location.pathname
+window.globalThis = window
+let z = 0; document.querySelector('canvas').parentElement.addEventListener('wheel', e => { e.preventDefault(); z += e.deltaY; document.getElementById('zoom').textContent = String(z) }, { passive: false })</script>`))
+      if (path === '/map') return send('text/html', page('Map', `<canvas id="map" width="800" height="400" style="background:#cde"></canvas><p id="zoom">0</p><div style="height:2000px"></div>
+<script>let z = 0; document.getElementById('map').addEventListener('wheel', e => { e.preventDefault(); z += e.deltaY; document.getElementById('zoom').textContent = String(z) }, { passive: false })</script>`))
       if (path === '/leftover') return send('text/html', page('Leftover', `
 <article>
   <h1>Core story</h1>

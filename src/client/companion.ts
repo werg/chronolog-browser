@@ -6,8 +6,8 @@ import type { PeerChannel } from './peers.js'
 
 const PROTOCOL = 'chronolog-browser.v2'
 /** What a member's tab may send on to the companion. Taking everyone elsewhere and submitting also need a controller's seat. */
-const ALLOWED = new Set(['hello', 'asset', 'fetch', 'document', 'cookie', 'storage', 'ws-open', 'ws-send', 'ws-close', 'open', 'alone'])
-const NEEDS_SEAT = (head: Head): boolean => (head.t === 'open' && !head.alone) || head.t === 'cookie' || (head.t === 'fetch' && !/^(?:GET|HEAD)$/i.test(String(head.method)))
+const ALLOWED = new Set(['hello', 'asset', 'fetch', 'document', 'cookie', 'ws-open', 'ws-send', 'ws-close', 'open', 'alone', 'hide'])
+const NEEDS_SEAT = (head: Head): boolean => (head.t === 'open' && !head.alone) || head.t === 'cookie' || head.t === 'hide' || (head.t === 'fetch' && !/^(?:GET|HEAD)$/i.test(String(head.method)))
   || (head.t === 'ws-send' && Boolean(head.op))
 
 export interface HostHandlers {
@@ -16,10 +16,14 @@ export interface HostHandlers {
   /** Letters being typed, or word that the log has something new. */
   onLive(from: PeerChannel, frame: Frame): void
   onClose(reason: string): void
+  /** A member's tab is no longer linked. */
+  onLeft(device: string): void
   mayAct(device: string): boolean
   isMember(device: string): boolean
   /** An entry for what is not recorded. Returns what to answer. */
   onDo(device: string, head: Head): Head[]
+  /** What a member's copy shows. */
+  onSum(from: PeerChannel, head: Head): void
 }
 
 export class HostLink {
@@ -68,12 +72,16 @@ export class HostLink {
     channel.onclose = () => {
       this.members.delete(peer)
       this.pass({ t: 'bye', peer })
+      if (![...this.members.values()].some(m => m.device === channel.device)) this.on.onLeft(channel.device)
     }
     return frame => {
       const { head, body } = frame
       if (head.t === 'do') return this.on.onDo(channel.device, head).forEach(h => channel.send(h))
       if (!this.on.isMember(channel.device)) return
       if (head.t === 'poke' || (head.t === 'draft' && this.on.mayAct(channel.device))) return this.on.onLive(channel, frame)
+      // Who points or asks is what the link proves, too.
+      if (head.t === 'here') return head.gather && !this.on.mayAct(channel.device) ? undefined : this.on.onLive(channel, { head: { ...head, by: channel.device, gone: undefined }, body })
+      if (head.t === 'sum') return this.on.onSum(channel, head)
       if (!ALLOWED.has(head.t)) return
       if (NEEDS_SEAT(head) && !this.on.mayAct(channel.device)) {
         if (head.id !== undefined) channel.send({ t: 'reply', id: head.id, status: 403, error: 'Watching only' })

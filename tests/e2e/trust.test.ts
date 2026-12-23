@@ -90,7 +90,8 @@ test('watching, passwords and the sandbox', { timeout: 80_000 }, async (t: TestC
     await ada.getByRole('heading', { name: 'Reconnect your browser' }).waitFor({ timeout: 20_000 })
     await bob.getByText('No direct connection to').first().waitFor({ timeout: 20_000 })
     await room.linked(ada, bob)
-    await room.pair(ada)
+    // It was shown before, so it goes on for everyone.
+    await room.pair(ada, { show: false })
     await frameOf(bob).locator('#count').waitFor({ timeout: 20_000 })
     await ada.getByRole('button', { name: 'Stop sharing' }).click()
     await bob.getByRole('heading', { name: 'Share a browser with everyone here' }).waitFor({ timeout: 10_000 })

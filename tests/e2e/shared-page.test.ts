@@ -97,7 +97,7 @@ test('one page, live for everyone', { timeout: 90_000 }, async (t: TestContext) 
     await frameOf(ada).locator('#push').click()
     await both('#feed', '/pushed')
     assert.equal(await bob.getByLabel('Address').inputValue(), `${site.url}/pushed`)
-    await bob.getByRole('button', { name: 'Back' }).click()
+    await bob.getByRole('button', { name: 'Back', exact: true }).click()
     await both('#feed', '/')
   })
 

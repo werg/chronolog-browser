@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 // One member's part in a shared browser. The room's log says who hosts, who may act, which page is
 // open and what everyone did on it; the direct link to the hoster's tab brings the page itself.
+import { alike, settled } from '../shared/alike.js'
+import { apart, zoomOf } from './address.js'
 import { HostLink } from './companion.js'
 import { acceptChannels, openChannel, type PeerChannel, type PeerLinks } from './peers.js'
 import { LiveLedger, type Signals } from './ledger.js'
 import { Recorder, type ContentStore } from './recorder.js'
 import { Recording, type History } from './recording.js'
-import { Downloads, Sandbox, unpack } from './sandbox.js'
-import type { Approval, ApprovalDecision, BrowserSummary, PageHead, PageOp, PageRecord } from '../types.js'
+import { Downloads, Sandbox, unpack, type Here, type Spot } from './sandbox.js'
+import type { Approval, ApprovalDecision, BrowserSummary, Hide, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** The part of a Chronolog session the view needs; `LogApplicationSession` and page sessions fit. */
@@ -37,9 +39,25 @@ export interface RoomHandlers {
   onHostEnded(reason: string): void
   /** Sites where the hoster is signed in, for the hoster to see. */
   onPersonal(sites: PersonalSite[]): void
-  /** `room.solo` or `room.behind` changed. */
+  /** `room.solo`, `room.behind` or `room.preparing` changed. */
   onMode(): void
+  /** Who is here, or whom this person follows, changed. */
+  onPresence(): void
+  /** Where the others' pointers are now, in pixels of the page's frame. */
+  onSpots(spots: Spot[]): void
+  /** Someone pressed the button where they point. */
+  onTap(device: string): void
+  /** Someone wants everyone to see what they see. */
+  onGather(device: string): void
+  /** Someone who may only watch asks the hoster for control. */
+  onHand(device: string): void
   /** Leftover overlays on the hoster's copy. */
+  /** What was taken off the page, all of it. */
+  onHides(hides: Hide[]): void
+  /** Someone's copy was compared with the hoster's: `same` is null where that is not known any more. */
+  onMatch(device: string, same: boolean | null): void
+  /** Where the element is that would go, while this person points at one. */
+  onPicking(box: { x: number; y: number; width: number; height: number } | null): void
   onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
 }
 export interface PersonalSite { site: string; /** The others' copies may read there by themselves. */ open: boolean }
@@ -58,8 +76,16 @@ const REST_MS = 2_000
 const SYNC_MS = 20_000
 const COVER_MS = 12_000
 const ANSWER_MS = 15_000
+/** Everyone says this often that they are here, and is gone after so long without a word. */
+const BEAT_MS = 5_000
+const GONE_MS = 16_000
 /** Entries made at the same time may still change places: look this far back. */
 const REORDER = 200
+/** Pages go on loading after they opened: they are looked at this often, until nothing new comes. */
+const SETTLED_MS = 3_000
+const MAX_LOOKS = 10
+/** After so long without a turn of the wheel, a map has written into the address where it is. */
+const ZOOMED_MS = 1_500
 
 export const newId = (): string => Array.from(crypto.getRandomValues(new Uint8Array(9)), b => b.toString(36).padStart(2, '0')).join('')
 
@@ -85,6 +111,8 @@ export class Room {
   solo: Page | null = null
   /** Someone did something that the page here has no place for. */
   behind = false
+  /** The person sharing has the page alone for now: nothing of it goes to the others or into the log. */
+  preparing = false
   channel: PeerChannel | null = null
   /** What is not recorded is known only to the tabs taking part. */
   private readonly unlogged: LiveLedger
@@ -105,7 +133,7 @@ export class Room {
   private incoming: Promise<unknown> = Promise.resolve()
   private lastReload = 0
   private linking: string | null = null
-  /** Actions made before this device's log knew their page. */
+  /** Actions made before this device's log knew their page, or before the hoster shows it. */
   private held: PageOp[] = []
 
   constructor(
@@ -122,8 +150,10 @@ export class Room {
       void this.recorder?.close()
     }
     addEventListener('pagehide', leave)
+    const beat = setInterval(() => this.beat(), BEAT_MS)
     this.off = () => {
       off()
+      clearInterval(beat)
       removeEventListener('pagehide', leave)
     }
   }
@@ -203,7 +233,7 @@ export class Room {
     // Whoever began last shares.
     const { logged, unlogged: { summary: live } } = this
     const s = this.summary = live && (!logged.host || live.since >= logged.since) ? live : logged
-    this.follow()
+    this.relink()
     await this.catchUp()
     for (const p of [this.page, this.spare]) p?.sandbox.allow(this.mayAct(), Boolean(this.host))
     this.on.onSummary(s)
@@ -225,6 +255,33 @@ export class Room {
     if (seq > page.seq) this.recorder?.hurry()
     page.seq = seq
     page.sandbox.perform(ops, after)
+    const turned = ops.findLast(o => o.kind === 'wheel')
+    if (turned && (!this.turned || this.turned.pageId !== turned.pageId || (turned.seq ?? 0) > (this.turned.seq ?? 0))) {
+      this.turned = turned
+      this.nudges = 0
+      this.level()
+    }
+  }
+
+  /** The last turn of the wheel that zoomed a map. */
+  private turned: PageOp | null = null
+  private nudges = 0
+  private leveling: ReturnType<typeof setTimeout> | undefined
+  /**
+   * Maps make more or less of the same turns, by how busy a computer is. So whoever turned the wheel
+   * sets how far in the map is, and a copy that ended up elsewhere gets there turn by turn, at the same spot.
+   */
+  private level(): void {
+    clearTimeout(this.leveling)
+    this.leveling = setTimeout(() => {
+      const { turned, page } = this
+      if (!turned || this.closed || this.solo || this.preparing || turned.pageId !== page?.head.id || turned.author === this.session.publicKeyHex || this.nudges >= 8) return
+      const [mine, theirs] = [this.address, this.addresses.get(String(turned.author)) ?? ''].map(zoomOf)
+      if (mine == null || theirs == null || Math.abs(theirs - mine) < 0.5) return
+      this.nudges++
+      page.sandbox.nudge(turned, theirs > mine)
+      this.level()
+    }, ZOOMED_MS)
   }
 
   get isHost(): boolean { return this.summary?.host === this.session.publicKeyHex }
@@ -234,7 +291,7 @@ export class Room {
   // ---- The link to the hoster ----
 
   /** Keeps this tab linked to whoever hosts now. */
-  private follow(): void {
+  private relink(): void {
     const s = this.summary!
     const wanted = s.host && !this.isHost && (this.isMember || (s.live && this.consent === s.since)) ? `${s.host} ${s.hostSession} ${s.since}` : null
     if (this.host && !this.isHost) this.stopHosting()
@@ -260,7 +317,10 @@ export class Room {
         let heard = false
         const channel = await openChannel(this.links!, device, session, frame => {
           // Pokes go to every link, also to one that is not let in yet.
-          if (frame.head.t === 'welcome') heard = true
+          if (frame.head.t === 'welcome' && !heard) {
+            heard = true
+            this.tellHere({ hi: true })
+          }
           this.incoming = this.incoming.then(() => this.hear(frame)).catch(() => {})
         })
         if (this.linking !== wanted || this.closed) return channel.close()
@@ -282,6 +342,7 @@ export class Room {
         if (this.channel === channel) this.channel = null
         this.unlogged.lost()
         this.setSolo(false)
+        this.nobodyHere()
         wait = 500
       } catch { /* tried again below */ }
       if (this.linking !== wanted || this.closed) return
@@ -311,7 +372,7 @@ export class Room {
     if (!this.summary?.live) return this.write('join', { label })
     this.consent = this.summary.since
     this.label = label
-    this.follow()
+    this.relink()
     return true
   }
 
@@ -319,8 +380,14 @@ export class Room {
     const host = await HostLink.connect(url, code, this.session.publicKeyHex, {
       onFrame: frame => { this.incoming = this.incoming.then(() => this.hear(frame)).catch(() => {}) },
       onLive: (from, frame) => this.live(from, frame),
+      onLeft: device => {
+        const head = { t: 'here', by: device, gone: true }
+        this.host?.broadcast(head)
+        this.meet(head)
+      },
       mayAct: device => this.mayAct(device),
       isMember: device => Boolean(this.summary?.seats[device]),
+      onSum: (from, head) => void this.compare(from, head),
       onDo: (device, { id, command, input }) => {
         const mine = ['join', 'op'].includes(String(command)) ? this.unlogged.write(device, String(command), (input ?? {}) as Record<string, unknown>) : 'browser:host_only'
         if (this.unlogged.summary) this.summary = this.unlogged.summary
@@ -358,6 +425,7 @@ export class Room {
     this.recorder = null
     this.unlogged.finish()
     host?.close()
+    this.nobodyHere()
     this.showNothing()
     void recorder?.close()
   }
@@ -388,8 +456,61 @@ export class Room {
 
   decide(id: string, decision: ApprovalDecision): void { this.host?.send({ t: 'decide', id, decision }) }
 
-  /** Hide a leftover overlay on every copy. Only the hoster may do this. */
-  hide(selector: string): void { if (this.isHost) this.host?.send({ t: 'hide', selector }) }
+  /** Takes something off the page on every copy, or puts it back. Whoever may click may do this. */
+  hide(selector: string, label: string, off = true): void { if (this.mayAct()) this.send({ t: 'hide', selector, label, off }) }
+  pick(on: boolean): void { if (this.mayAct()) this.page?.sandbox.pick(on) }
+
+  // ---- Whether the others see what the hoster sees ----
+
+  /** By device: whether its copy shows the same as the hoster's. */
+  readonly matches = new Map<string, boolean>()
+
+  /** A copy that just opened still repeats what was done before: nothing to look at yet, nor to click. */
+  catching = false
+  private async settle(sandbox: Sandbox): Promise<void> {
+    await this.refresh().catch(() => {})
+    if (sandbox !== this.page?.sandbox || !sandbox.hasPast) return
+    this.catching = true
+    this.on.onMode()
+    await Promise.race([sandbox.sync(), new Promise(r => setTimeout(r, SYNC_MS))])
+    if (sandbox !== this.page?.sandbox) return
+    this.catching = false
+    this.on.onMode()
+  }
+
+  /** Tells the hoster what this copy shows, once it had time to get there. */
+  private async report(sandbox: Sandbox, again: boolean): Promise<void> {
+    await sandbox.sync()
+    let sum: Sum | null = null
+    for (let i = 0, still = false; i < MAX_LOOKS && !still; i++) {
+      await new Promise(r => setTimeout(r, SETTLED_MS))
+      if (this.host || this.solo || this.preparing || sandbox !== this.page?.sandbox) return
+      const now = await sandbox.sum()
+      still = Boolean(sum && settled(sum, now))
+      sum = now
+    }
+    if (this.page && sandbox === this.page.sandbox) this.channel?.send({ t: 'sum', page: this.page.head.id, sum, again })
+  }
+
+  private async compare(from: PeerChannel, head: Head): Promise<void> {
+    const { page } = this
+    if (!page || this.preparing || head.page !== page.head.id) return
+    const mine = await page.sandbox.sum()
+    if (page !== this.page) return
+    const same = alike(mine, head.sum as Sum)
+    if (!same && !head.again) return from.send({ t: 'again', page: page.head.id })
+    this.matches.set(from.device, same)
+    this.on.onMatch(from.device, same)
+  }
+
+  /** The hoster sees something else: this copy opens anew and repeats what was done. */
+  private async retry(): Promise<void> {
+    const { page } = this
+    if (!page || this.solo) return
+    if (!page.sandbox.holdsSecret) this.catchUpNow()
+    for (let i = 0; this.spare && i < 300; i++) await new Promise(r => setTimeout(r, 100))
+    if (this.page?.head.id === page.head.id) await this.report(this.page.sandbox, true)
+  }
 
   // ---- Frames ----
 
@@ -398,8 +519,22 @@ export class Room {
     switch (head.t) {
       case 'blob': return this.downloads.add(frame)
       case 'page':
-        if (!head.alone) this.recorder?.open(head.page as PageHead, body, Boolean(head.gz))
+        if (!head.alone) {
+          this.preparing = Boolean(head.preparing)
+          this.recorder?.open(head.page as PageHead, body, Boolean(head.gz), this.preparing)
+        }
         return this.show(head.page as PageHead, new TextDecoder().decode(await unpack(body, Boolean(head.gz))), Boolean(head.alone))
+      case 'hides':
+        await this.page?.sandbox.take(frame)
+        await this.spare?.sandbox.take(frame)
+        if (head.page === this.page?.head.id) this.on.onHides(head.hides as Hide[])
+        return
+      case 'again': return head.page === this.page?.head.id ? void this.retry() : undefined
+      case 'preparing':
+        this.preparing = true
+        this.setSolo(false)
+        this.on.onSpots([])
+        return this.on.onMode()
       case 'opening': return this.solo ? undefined : this.on.onOpening(String(head.url))
       case 'personal': return this.on.onPersonal(this.personal = head.sites as PersonalSite[])
       case 'now': return this.host ? undefined : this.unlogged.hearNow(head)
@@ -407,6 +542,7 @@ export class Room {
       case 'held': return this.on.onNotice(`Parts of the page stay empty for others, because you are signed in at ${head.host}. Under “People” you can let their pages load from there.`)
       case 'poke': return void this.session.sync?.().then(() => this.refresh()).catch(() => {})
       case 'draft': return this.draft(head)
+      case 'here': return this.meet(head)
       case 'ask': return this.host ? this.on.onAsk(head.approval as Approval) : undefined
       case 'answered': return this.on.onAnswered(String(head.id))
       case 'notice': return this.on.onNotice(String(head.message))
@@ -424,7 +560,146 @@ export class Room {
     void this.hear(frame)
   }
 
+  // ---- Who is here, where they point and what they look at. Only over the links, never in the log ----
+
+  /** When each member was last heard of. */
+  private readonly heard = new Map<string, number>()
+  /** The addresses the page took on by itself: in each member's copy, and in this one. */
+  private readonly addresses = new Map<string, string>()
+  private address = ''
+  /** Whose view this person's page scrolls along with. */
+  following: string | null = null
+  /** The sharing whose hoster this person began to follow by coming. */
+  private greeted = 0
+  /** False: the others do not see this person's pointer. */
+  pointing = true
+
+  isHere(device: string): boolean { return device === this.session.publicKeyHex || (this.link === 'open' && device === this.summary?.host) || this.heard.has(device) }
+
+  private tellHere(head: Record<string, unknown>): void {
+    const all: Head = { ...head, t: 'here' }
+    if (this.host) this.host.broadcast({ ...all, by: this.session.publicKeyHex })
+    else this.channel?.send(all)
+  }
+
+  private beat(): void {
+    this.tellHere({})
+    for (const [device, at] of this.heard) if (Date.now() - at > GONE_MS) this.meet({ t: 'here', by: device, gone: true })
+  }
+
+  private nobodyHere(): void {
+    this.heard.clear()
+    this.addresses.clear()
+    this.on.onSpots([])
+    this.on.onPresence()
+  }
+
+  private meet(head: Head): void {
+    const by = String(head.by)
+    if (by === this.session.publicKeyHex || !this.summary?.seats[by]) return
+    if (head.gone) {
+      this.heard.delete(by)
+      this.addresses.delete(by)
+      this.page?.sandbox.point(by, null)
+      if (this.following === by) this.following = null
+      return this.on.onPresence()
+    }
+    const known = this.heard.has(by)
+    this.heard.set(by, Date.now())
+    if (!known) this.on.onPresence()
+    if (head.hi) {
+      this.tellHere({})
+      this.tellAddress()
+    }
+    if (head.hand && this.host) this.on.onHand(by)
+    if (head.gather && this.mayAct(by) && !this.solo) {
+      this.follow(by)
+      this.on.onGather(by)
+    }
+    if (head.want === this.session.publicKeyHex && !this.solo) this.page?.sandbox.where()
+    if (!this.page || head.page !== this.page.head.id) return
+    if (typeof head.u === 'string') {
+      this.addresses.set(by, head.u)
+      this.level()
+    }
+    if (head.p !== undefined) {
+      this.page.sandbox.point(by, head.p as Pointer | null)
+      if (head.down && !this.solo) this.on.onTap(by)
+    }
+    if (head.v && this.following === by) this.page.sandbox.look(head.v as View, head.frame as number[] | undefined)
+  }
+
+  /** What this person's own copy says about them. */
+  private showHere(sandbox: Sandbox, here: Here): void {
+    if (this.solo || this.preparing || sandbox !== this.page?.sandbox || (here.p && !this.pointing)) return
+    this.tellHere({ ...here, page: this.page.head.id })
+  }
+
+  setPointing(on: boolean): void {
+    this.pointing = on
+    if (!on && this.page) this.tellHere({ p: null, page: this.page.head.id })
+  }
+
+  /** Scrolls along with someone until this person scrolls by themselves; null stops it. */
+  follow(device: string | null): void {
+    this.following = device
+    if (device) this.tellHere({ want: device })
+    this.on.onPresence()
+  }
+
+  private tellAddress(): void { if (this.page && !this.solo && !this.preparing && this.address) this.tellHere({ u: this.address.slice(0, 4000), page: this.page.head.id }) }
+
+  /**
+   * Brings everyone to what this person has in view. Where copies went apart, as maps do, the page
+   * opens again for all at the address this one has: that is told by true.
+   */
+  gather(): boolean {
+    if (this.solo || !this.mayAct() || !this.page) return false
+    this.following = null
+    this.tellHere({ gather: true })
+    this.on.onPresence()
+    const again = Boolean(this.address) && ([...this.addresses.values()].some(u => apart(u, this.address)) || [...this.matches.values()].includes(false))
+    if (again) this.open(this.address)
+    return again
+  }
+
+  askForControl(): void { this.tellHere({ hand: true }) }
+
   // ---- Copies ----
+
+  /** Takes the page from the others, to answer cookie boxes, sign in or find something before they see it. */
+  prepare(): void {
+    if (!this.host || !this.page || this.preparing) return
+    this.setSolo(false)
+    this.preparing = true
+    this.recorder?.pause()
+    this.on.onMode()
+    this.host.send({ t: 'prepare', on: true, url: this.address || this.page.head.url })
+  }
+
+  /**
+   * The page as the hoster got it ready is everyone's: their copies open it and repeat what was done on it,
+   * as for someone who comes later. Nobody could repeat a password, so then it opens anew, signed in.
+   */
+  async showEveryone(): Promise<void> {
+    const { page, host } = this
+    if (!page || !host || !this.preparing) return
+    await page.sandbox.finish()
+    if (page !== this.page || !this.preparing) return
+    if (page.sandbox.holdsSecret) return host.send({ t: 'prepare', on: false, url: this.address || page.head.url })
+    this.preparing = false
+    this.recorder?.release()
+    host.send({ t: 'prepare', on: false })
+    this.on.onMode()
+    await this.enter(page.head)
+    this.tellAddress()
+  }
+
+  /** The page's entry in the log. What was done on it follows. */
+  private async enter({ id, url, by }: PageHead): Promise<void> {
+    await this.write('page', { id, url, title: '', by })
+    await this.refresh()
+  }
 
   /** The copy this person looks at. */
   get shown(): Page | null { return this.solo ?? this.page }
@@ -441,19 +716,40 @@ export class Room {
     this.spare?.sandbox.remove()
     this.spare = null
     this.behind = false
+    this.catching = false
+    this.addresses.clear()
+    for (const device of this.matches.keys()) this.on.onMatch(device, null)
+    this.matches.clear()
+    this.address = ''
+    this.held = this.held.filter(op => op.pageId === head.id)
     this.page = this.make(head, html)
     if (this.solo) this.on.onNotice(`The others went to ${new URL(head.url).host}. Turn off “Just me” to join them.`)
     this.page.sandbox.show(!this.solo)
+    this.on.onSpots([])
     this.on.onPage(this.page.sandbox)
+    if (!this.host && this.summary?.host && this.greeted !== this.summary.since) {
+      this.greeted = this.summary.since
+      this.following = this.summary.host
+      this.on.onPresence()
+    }
+    const { sandbox } = this.page
+    // Where the person followed is by now, once there is a page to scroll.
+    void sandbox.sync().then(() => { if (sandbox === this.page?.sandbox && this.following) this.tellHere({ want: this.following }) })
+    if (this.preparing) return this.on.onMode()
+    if (!this.host) {
+      void this.settle(sandbox)
+      void this.report(sandbox, false)
+    }
     if (this.host && this.summary?.page?.id !== head.id) {
-      void this.write('page', { id: head.id, url: head.url, title: '', by: head.by }).then(() => this.refresh())
+      void this.enter(head)
     } else void this.refresh()
   }
 
   /** The page here stays as it is and becomes this person's own; a fresh copy goes on with the others. */
   setSolo(on: boolean): void {
-    if (on === Boolean(this.solo) || (on && !this.page)) return
+    if (on === Boolean(this.solo) || (on && (!this.page || this.preparing))) return
     if (on) {
+      this.tellHere({ p: null, page: this.page!.head.id })
       const { head, html } = this.solo = this.page!
       this.spare?.sandbox.remove()
       this.spare = null
@@ -474,12 +770,13 @@ export class Room {
     this.on.onMode()
   }
 
-  /** Opens this copy anew and repeats what the log has; the old one stays in view until then. */
+  /** Opens this copy anew and repeats what the log has; the old one stays in view until then. What was taken off stays off. */
   catchUpNow(): void {
     if (!this.page || this.spare) return
     const { head, html } = this.page
     this.spare = this.make(head, html)
     this.spare.sandbox.show(false)
+    this.spare.sandbox.hideAll(this.page.sandbox)
     this.on.onPage(this.spare.sandbox)
     void this.refresh()
     void this.replace(this.spare)
@@ -547,15 +844,17 @@ export class Room {
   private make(head: PageHead, html: string): Page {
     const alone = (): boolean => page === this.solo
     const send = (h: Head, body?: Uint8Array): void => {
+      // Pages open with what the hoster's copy stored.
+      if (h.t === 'storage' && !this.host) return
       // What a page of one's own writes down stays its own.
       if (!alone()) {
         this.recorder?.ask(sandbox.copy, h, body)
         this.send(h, body)
-      } else if (h.t !== 'cookie') this.send({ ...h, alone: true }, body)
+      } else if (h.t !== 'cookie' && h.t !== 'storage') this.send({ ...h, alone: true }, body)
     }
     const sandbox: Sandbox = new Sandbox(head, html, this.downloads, { send }, {
       onOp: op => { if (!alone()) this.act(op) },
-      onDraft: op => { if (!alone()) this.typing(op) },
+      onDraft: op => { if (!alone() && !this.preparing) this.typing(op) },
       onOpen: (to, body) => {
         if (alone()) return body || (to.method ?? 'GET') !== 'GET' ? this.on.onNotice('Nothing was submitted: “Just me” is on.') : this.send({ t: 'open', url: to.url, alone: true })
         if (sandbox !== this.page?.sandbox) return
@@ -563,10 +862,17 @@ export class Room {
         if (to.auto ? !this.host : !this.mayAct()) return
         this.send({ t: 'open', url: to.url, method: to.method, type: to.type, op: to.op }, body)
       },
-      onMoved: at => { if (sandbox === this.shown?.sandbox) this.on.onMoved(at) },
-      onDisorder: () => { if (!alone()) this.straighten(sandbox) },
+      onMoved: at => {
+        if (sandbox === this.page?.sandbox && at.url !== this.address) {
+          this.address = at.url
+          this.tellAddress()
+          this.level()
+        }
+        if (sandbox === this.shown?.sandbox) this.on.onMoved(at)
+      },
+      onDisorder: () => { if (!alone() && !this.preparing) this.straighten(sandbox) },
       onMissed: () => {
-        if (sandbox !== this.page?.sandbox || this.behind) return
+        if (sandbox !== this.page?.sandbox || this.behind || this.preparing) return
         this.behind = true
         this.on.onMode()
       },
@@ -577,7 +883,12 @@ export class Room {
         this.catchUpNow()
       },
       onNotice: message => this.on.onNotice(message),
-      onLook: look => { if (this.host && sandbox === this.shown?.sandbox) this.on.onLook?.(look) },
+      onHere: here => this.showHere(sandbox, here),
+      onSpots: spots => { if (!this.solo && sandbox === this.page?.sandbox) this.on.onSpots(spots) },
+      onStrayed: () => { if (this.following && !this.solo && sandbox === this.page?.sandbox) this.follow(null) },
+      onLook: look => { if (this.mayAct() && sandbox === this.shown?.sandbox) this.on.onLook?.(look) },
+      onPicking: box => { if (sandbox === this.page?.sandbox) this.on.onPicking(box) },
+      onPicked: ({ selector, label }) => { if (sandbox === this.page?.sandbox && !this.solo) this.hide(selector, label) },
     })
     sandbox.allow(this.mayAct(), Boolean(this.host))
     const page: Page = { sandbox, head, html, seq: 0 }
@@ -588,6 +899,8 @@ export class Room {
     for (const p of [this.page, this.spare, this.solo]) p?.sandbox.remove()
     this.page = this.spare = this.solo = null
     this.behind = false
+    this.preparing = false
+    this.following = null
     this.on.onMode()
   }
 
@@ -597,6 +910,7 @@ export class Room {
   private acting: Promise<unknown> = Promise.resolve()
 
   private act(op: PageOp): void {
+    if (this.preparing) return void this.held.push(op)
     if (!this.mayAct()) return this.on.onNotice(refusal('seat_required'))
     if (op.pageId !== this.page?.head.id) return
     if (this.summary?.page?.id !== op.pageId) return void this.held.push(op)
@@ -606,11 +920,11 @@ export class Room {
 
   /** Where the address bar leads: everyone, or only this person. */
   open(url: string): void { this.send(this.solo ? { t: 'open', url, alone: true } : { t: 'open', url, op: newId() }) }
-  reload(): void { if (this.shown) this.open(this.solo ? this.solo.head.url : this.summary?.page?.url ?? this.page!.head.url) }
+  reload(): void { if (this.shown) this.open(this.solo ? this.solo.head.url : this.preparing ? this.address || this.page!.head.url : this.summary?.page?.url ?? this.page!.head.url) }
   travel(by: number): void {
     if (!this.shown) return
     const op: PageOp = { opId: newId(), pageId: this.shown.head.id, kind: 'back', text: String(by) }
-    if (this.solo) this.solo.sandbox.perform([op])
+    if (this.solo || this.preparing) this.shown.sandbox.perform([op])
     else this.act(op)
   }
 
@@ -623,9 +937,9 @@ export class Room {
 
   private typing(op: PageOp & { from?: number }): void {
     if (!this.mayAct()) return
-    if (op.kind === 'drag') {
-      const { opId, path, from, at, frame, pageId, px } = op
-      return this.tellAll({ t: 'draft', o: opId, d: path, n: from, ...(at ? { at, frame, pageId, px } : {}) })
+    if (op.kind === 'drag' || op.kind === 'wheel') {
+      const { opId, path, from, at, frame, pageId, px, x, y, mods } = op
+      return this.tellAll({ t: 'draft', o: opId, d: path, n: from, ...(at && !from ? { at, frame, pageId, px, ...(op.kind === 'wheel' ? { w: { x, y, mods } } : {}) } : {}) })
     }
     this.waiting = op
     this.timer ??= setTimeout(() => {
@@ -641,12 +955,12 @@ export class Room {
   private draft(head: Head): void {
     const opId = String(head.o)
     if (head.at) {
-      this.places.set(opId, { opId, kind: head.d ? 'drag' : 'text', px: Boolean(head.px), ...(head.b === undefined ? {} : { base: String(head.b).slice(0, 500) }), seen: Number(head.l) || 0, at: head.at as PageOp['at'], frame: head.frame as number[] | undefined, pageId: String(head.pageId) })
+      this.places.set(opId, { opId, kind: head.w ? 'wheel' : head.d ? 'drag' : 'text', ...(head.w as Pick<PageOp, 'x' | 'y' | 'mods'> | undefined), px: head.px === 'corner' || head.px === 'middle' ? head.px : undefined, ...(head.b === undefined ? {} : { base: String(head.b).slice(0, 500) }), seen: Number(head.l) || 0, at: head.at as PageOp['at'], frame: head.frame as number[] | undefined, pageId: String(head.pageId) })
       if (this.places.size > 50) this.places.delete(this.places.keys().next().value!)
     }
     const place = this.places.get(opId)
     if (!place || place.pageId !== this.page?.head.id) return
-    if (place.kind === 'drag') this.page.sandbox.draft({ ...place, path: head.d as number[], from: Number(head.n) } as PageOp)
+    if (place.kind === 'drag' || place.kind === 'wheel') this.page.sandbox.draft({ ...place, path: head.d as number[], from: Number(head.n) } as PageOp)
     else this.page.sandbox.draft({ ...place, pos: Number(head.p), cut: Number(head.c), text: String(head.s) })
   }
 

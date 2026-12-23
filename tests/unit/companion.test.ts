@@ -13,7 +13,7 @@ import type { PageHead } from '../../src/types.js'
 
 const NONE = new Uint8Array(0)
 
-async function start(t: TestContext, handler: http.RequestListener): Promise<{ site: string; c: Companion; say(peer: string, head: Head, body?: Uint8Array): Promise<void>; next(peer: string, type: string): Promise<Frame>; page: PageHead }> {
+async function start(t: TestContext, handler: http.RequestListener, show = true): Promise<{ site: string; c: Companion; say(peer: string, head: Head, body?: Uint8Array): Promise<void>; next(peer: string, type: string): Promise<Frame>; page: PageHead }> {
   const server = http.createServer(handler)
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   const site = `http://127.0.0.1:${(server.address() as { port: number }).port}`
@@ -33,6 +33,7 @@ async function start(t: TestContext, handler: http.RequestListener): Promise<{ s
   c.attach('host')
   await say('', { t: 'hello' })
   const { head } = await next('', 'page')
+  if (show) await say('', { t: 'prepare', on: false })
   return { site, c, say, next, page: head.page as PageHead }
 }
 const body = ({ head, body: b }: Frame): string => new TextDecoder().decode(head.gz ? gunzipSync(b) : b)
@@ -247,4 +248,21 @@ test('the bridge: right code, one origin, loopback names only, and few guesses',
   assert.equal(await dial(bridge.code, { origin: 'https://other.example' }), '403')
   for (let i = 0; i < 10; i++) assert.equal(await dial(wrong), '4401')
   assert.equal(await dial(bridge.code), '429')
+})
+
+test('while the hoster gets the page ready, a member gets nothing of it, whatever they ask for', async t => {
+  let hits = 0
+  const { site, say, next, page } = await start(t, (req, res) => { if (req.url !== '/') hits++; res.end('<p>hi') }, false)
+  await say('m1', { t: 'hello' })
+  await next('m1', 'preparing')
+  await say('m1', { t: 'alone', on: true })
+  await say('m1', { t: 'open', url: `${site}/sly` })
+  await say('m1', { t: 'open', url: `${site}/sly`, alone: true })
+  await say('m1', { t: 'prepare', on: false })
+  await say('m1', { t: 'hide', selector: 'p', label: '', off: true })
+  await say('m1', { t: 'fetch', id: 1, page: page.id, url: `${site}/n`, from: site, n: 0 })
+  assert.equal((await next('m1', 'reply')).head.status, 410)
+  assert.equal(hits, 0)
+  await say('', { t: 'prepare', on: false })
+  assert.equal(((await next('m1', 'page')).head.page as PageHead).id, page.id, 'then it is the very same page')
 })

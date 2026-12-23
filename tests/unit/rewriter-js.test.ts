@@ -22,6 +22,7 @@ const STUBS = `
   for (const n of ['location', 'top', 'parent']) {
     Object.defineProperty(Object.prototype, '__cb_' + n, { configurable: true, get() { return this[n] }, set(v) { this[n] = v } });
   }
+  globalThis.__cb_self = globalThis;
   globalThis.__cb_wrap = o => o;
   globalThis.__cb_rw = c => c;
   globalThis.__cb_Function = function (...a) { return Function(...a) };
@@ -142,12 +143,12 @@ test('rewritten snippets re-parse and behave like the originals', () => {
 })
 
 test('member assignment targets stay assignable and virtualized', () => {
-  assert.equal(rewriteJs('window.location += "x"'), 'globalThis.__cb_ref(window,"location").v += "x"')
-  assert.equal(rewriteJs('location += "#x"'), 'globalThis.__cb_ref(globalThis,"location").v += "#x"')
-  assert.match(rewriteJs('a[k] ??= 1'), /^globalThis\.__cb_ref\(a,k\)\.v \?\?= 1$/)
+  assert.equal(rewriteJs('window.location += "x"'), '__cb_ref(window,"location").v += "x"')
+  assert.equal(rewriteJs('location += "#x"'), '__cb_ref(__cb_self,"location").v += "#x"')
+  assert.match(rewriteJs('a[k] ??= 1'), /^__cb_ref\(a,k\)\.v \?\?= 1$/)
   assert.equal(rewriteJs('super.x; class A extends B { f(k) { return super[k] + super.location } }').includes('__cb_'), false)
   assert.equal(rewriteJs('window?.location'), 'window?.__cb_location')
-  assert.equal(rewriteJs('a?.[k]'), 'a?.[globalThis.__cb_key(k)]')
+  assert.equal(rewriteJs('a?.[k]'), 'a?.[__cb_key(k)]')
 })
 
 test('bindings, labels, keys and exports are left alone', () => {
@@ -176,31 +177,31 @@ const u = import.meta.url`,
   assert.ok(code.includes(`from "https://social.example/app/a.js" with { type: 'json' }`), code)
   assert.ok(code.includes(`from "https://social.example/b.js"`), code)
   assert.ok(code.includes(`from 'react'`), code)
-  assert.ok(code.includes(`__cb_import(globalThis.__cb_url('./d.js',"${BASE}"))`), code)
+  assert.ok(code.includes(`__cb_import(__cb_url('./d.js',"${BASE}"))`), code)
   assert.ok(code.includes(`__cb_meta("${BASE}").url`), code)
   assert.deepEqual(imports, ['https://social.example/app/a.js', 'https://social.example/b.js', 'react'])
   assertParses(code)
 })
 
 test('eval and Function stay virtual when they are reached through the global object', () => {
-  assert.equal(rewriteJs('window.eval("location.href")'), 'window.eval(globalThis.__cb_rw("location.href"))')
-  assert.equal(rewriteJs('window["eval"]("location.href")'), 'window["eval"](globalThis.__cb_rw("location.href"))')
-  assert.equal(rewriteJs('(0, eval)("location.href")'), '(0, eval)(globalThis.__cb_rw("location.href"))')
-  assert.equal(rewriteJs('new window.Function("return location.href")'), 'new globalThis.__cb_Function("return location.href")')
-  assert.equal(rewriteJs('globalThis.Function("return 1")'), 'globalThis.__cb_Function("return 1")')
-  assert.equal(rewriteJs('Reflect.get(window, "location", window)'), 'globalThis.__cb_get(window, "location", window)')
+  assert.equal(rewriteJs('window.eval("location.href")'), 'window.eval(__cb_rw("location.href"))')
+  assert.equal(rewriteJs('window["eval"]("location.href")'), 'window["eval"](__cb_rw("location.href"))')
+  assert.equal(rewriteJs('(0, eval)("location.href")'), '(0, eval)(__cb_rw("location.href"))')
+  assert.equal(rewriteJs('new window.Function("return location.href")'), 'new __cb_Function("return location.href")')
+  assert.equal(rewriteJs('globalThis.Function("return 1")'), '__cb_Function("return 1")')
+  assert.equal(rewriteJs('Reflect.get(window, "location", window)'), '__cb_get(window, "location", window)')
   const worker = rewriteJsDetailed('importScripts("/lib.js")', { baseUrl: BASE })
-  assert.equal(worker.code, 'globalThis.__cb_importScripts("https://social.example/lib.js")')
+  assert.equal(worker.code, '__cb_importScripts("https://social.example/lib.js")')
   assert.deepEqual(worker.workerScripts, ['https://social.example/lib.js'])
 })
 
 test('postMessage target origins and bare top/parent are routed through the runtime', () => {
   assert.equal(
     rewriteJs('w.postMessage(m, location.origin); w.postMessage(m, "*"); w.postMessage(m, [buf])'),
-    'w.postMessage(m, globalThis.__cb_origin(globalThis.__cb_loc.origin)); w.postMessage(m, "*"); w.postMessage(m, [buf])'
+    'w.postMessage(m, __cb_origin(__cb_loc.origin)); w.postMessage(m, "*"); w.postMessage(m, [buf])'
   )
-  assert.equal(rewriteJs('postMessage(m, o)'), 'postMessage(m, globalThis.__cb_origin(o))')
-  assert.equal(rewriteJs('if (top !== self) parent.postMessage(1)'), 'if (globalThis.__cb_frame(top) !== self) globalThis.__cb_frame(parent).postMessage(1)')
+  assert.equal(rewriteJs('postMessage(m, o)'), 'postMessage(m, __cb_origin(o))')
+  assert.equal(rewriteJs('if (top !== self) parent.postMessage(1)'), 'if (__cb_frame(top) !== self) __cb_frame(parent).postMessage(1)')
   assert.equal(rewriteJs('function f(parent) { return parent.id }'), 'function f(parent) { return parent.id }')
 })
 
@@ -239,10 +240,14 @@ test('unchanged input stays as it is; unparseable input is still reported', () =
   assert.deepEqual(rewriteJsDetailed(clean), { code: clean, changed: false, parseFailed: false, imports: [] })
   const broken = 'location.href = ('
   const result = rewriteJsDetailed(broken)
-  assert.equal(result.code, 'globalThis.__cb_loc.href = (')
+  assert.equal(result.code, '__cb_loc.href = (')
   assert.equal(result.parseFailed, true)
   assert.equal(result.changed, true)
   assert.equal(rewriteJs(broken), result.code)
   const nonsense = '@@@'
   assert.equal(rewriteJsDetailed(nonsense).parseFailed, true)
+})
+
+test('a site may replace globalThis, window or self, and the rewritten script still finds its way', () => {
+  for (const code of ['window.location.href', 'location.reload()', 'a[k] = 1', 'x?.[k]', 'new Function("return 1")', 'const { location: l } = window']) assert.doesNotMatch(rewriteJs(code), /globalThis/, code)
 })

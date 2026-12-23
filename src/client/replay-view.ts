@@ -12,7 +12,7 @@ export function describe(op: PageOp, name: (device: string) => string): string {
   const where = quote(op.at?.label ?? op.at?.text ?? op.at?.name)
   const did = {
     click: `clicked${where || ' the page'}`, text: op.text ? `typed${quote(op.text)}` : 'deleted text', check: `${op.on ? 'ticked' : 'unticked'}${where || ' a box'}`,
-    select: `chose a value${where && ` in${where}`}`, key: `pressed ${op.key === ' ' ? 'Space' : op.key}`, drag: 'dragged', back: Number(op.text) > 0 ? 'went forward' : 'went back',
+    select: `chose a value${where && ` in${where}`}`, key: `pressed ${op.key === ' ' ? 'Space' : op.key}`, drag: 'dragged', wheel: `zoomed${where && ` in${where}`}`, back: Number(op.text) > 0 ? 'went forward' : 'went back',
   }[op.kind]
   return `${name(op.author ?? '')} ${did}`
 }

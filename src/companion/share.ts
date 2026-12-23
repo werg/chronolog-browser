@@ -23,8 +23,10 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), ...
     companion.attach(device)
   })
   bridge.on('frame', (frame: Frame) => {
-    if (frame.head.t === 'stop') events.emit('stopped')
-    else void companion.receive(frame)
+    if (frame.head.t === 'stop') {
+      companion.stopped()
+      events.emit('stopped')
+    } else void companion.receive(frame)
   })
   bridge.on('gone', () => status('The tab closed. Open it again and enter the same code to continue, or press Ctrl+C.'))
   bridge.on('locked', () => {

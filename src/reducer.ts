@@ -5,7 +5,7 @@
 // hoster's tab.
 export const BROWSER_REDUCER_SOURCE: string = `
 const MAX_OPS = 4096, MAX_SEATS = 64, MAX_PAGES = 64, MAX_TEXT = 65536;
-const KINDS = ['click', 'text', 'check', 'select', 'key', 'drag', 'back'];
+const KINDS = ['click', 'text', 'check', 'select', 'key', 'drag', 'wheel', 'back'];
 const EMPTY = { version: 2, host: null, hostSession: null, since: 0, newcomers: 'controller', seats: {}, page: null, pages: [], ops: [], opSeq: 0 };
 
 const base = s => (s && typeof s === 'object' && s.version === 2 ? s : EMPTY);

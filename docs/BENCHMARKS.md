@@ -19,7 +19,7 @@ Files are kept between pages, so the next page of the same site costs less: foll
 
 ## Using a page
 
-While nobody did anything for ten seconds, nothing was sent. Actions, as sent by the person who acted:
+While nobody does anything, each tab says every five seconds that it is still there, in under 100 bytes. Pointers and scrolling are sent while they move, at most 20 times a second. Neither was there when the figures below were taken. Actions, as sent by the person who acted:
 
 | Action | Sent |
 | --- | --- |

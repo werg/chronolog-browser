@@ -2,7 +2,7 @@
 // The frame a shared page lives in, seen from outside: it holds the downloads, answers the
 // runtime's questions through `link`, and feeds it other people's actions in the log's order.
 import RUNTIME from 'cb:runtime'
-import type { PageHead, PageOp } from '../types.js'
+import type { Hide, PageHead, PageOp, Pointer, View, Sum } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** No network, no storage, no origin. Everything comes in through one port. */
@@ -28,9 +28,21 @@ export interface SandboxHandlers {
   /** The frame no longer holds the page. */
   onLost(): void
   onNotice(message: string): void
-  /** What this copy still sees on top of the page, for the hoster to hide. */
+  onHere?(here: Here): void
+  /** Where the others' pointers are, in pixels of the frame. */
+  onSpots?(spots: Spot[]): void
+  /** This person scrolled by themselves. */
+  onStrayed?(): void
+  /** Where the element is that would go, while this person points at one; null once that is over. */
+  onPicking?(box: { x: number; y: number; width: number; height: number } | null): void
+  onPicked?(hide: { selector: string; label: string }): void
+  /** What this copy still sees on top of the page, to take off. */
   onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
 }
+
+/** Where this person points or looks now. `p` is null once the pointer left the page. */
+export interface Here { p?: Pointer | null; down?: boolean; v?: View; frame?: number[] }
+export interface Spot { who: string; x: number; y: number }
 
 type Message = { t: string } & Record<string, any>
 interface Doc { port: MessagePort; frame: number[]; has: Set<string>; ready: boolean; queue: Message[] }
@@ -41,11 +53,15 @@ interface Done { op: PageOp; /** Its place in the log; 0 while it has none. */ s
 const here = (a: PageOp, b: PageOp): boolean => String(a.frame ?? '') === String(b.frame ?? '') && JSON.stringify(a.at?.host) === JSON.stringify(b.at?.host)
   && (a.at?.id || b.at?.id ? a.at?.id === b.at?.id : a.at?.path === b.at?.path)
 
+const moves = (o: PageOp): boolean => o.kind === 'drag' || o.kind === 'wheel'
+
 /** Whether it matters that `b`, which comes after `a` in the log, may have come first here. */
 function wrong(a: Done, b: Done): boolean {
   const [x, y] = [a.op, b.op]
-  // Texts are put together in the log's order wherever they were typed; strokes lie on top of each other.
-  if ((x.kind === 'text' && y.kind === 'text') || (x.kind === 'drag' && y.kind === 'drag')) return false
+  // Dragging and zooming a map add up, whoever was first.
+  if (moves(x) && moves(y)) return false
+  // Texts are put together in the log's order wherever they were typed.
+  if (x.kind === 'text' && y.kind === 'text') return false
   // The other pressed Enter in the middle of this text.
   if (y.kind === 'text' && b.began < a.ended && here(x, y)) return true
   if (a.ended < b.ended) return false
@@ -91,6 +107,8 @@ export class Sandbox {
   private readonly asked = new Map<number, { doc: Doc; id: number; child?: Child }>()
   readonly copy = ++copies
   private readonly sockets = new Set<string>()
+  /** What the hoster took off the page: also for documents that are yet to open. */
+  private hides: string[] = []
   private closed = false
   private answered = false
   private loaded = false
@@ -134,7 +152,7 @@ export class Sandbox {
   }
 
   private async begin(port: MessagePort, frame: number[], head: PageHead | Omit<PageHead, 'id' | 'seed' | 'now'>, html: string, still = false): Promise<void> {
-    const doc: Doc = { port, frame, has: new Set(), ready: false, queue: [] }
+    const doc: Doc = { port, frame, has: new Set(), ready: false, queue: [{ t: 'hides', selectors: this.hides }] }
     this.docs.set(frame.join('.'), doc)
     port.onmessage = ({ data }) => void this.hear(doc, data as Message)
     const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
@@ -173,6 +191,7 @@ export class Sandbox {
         this.sockets.delete(m.key)
         return this.link.send({ t: 'ws-close', copy: this.copy, key: m.key })
       case 'cookie': return this.link.send({ t: 'cookie', value: m.value, url: m.url })
+      case 'storage': return this.link.send({ t: 'storage', kind: m.kind, op: m.op, key: m.key, value: m.value, url: m.url })
       case 'op':
         this.note(m.op, true, true)
         return this.on.onOp({ ...m.op, pageId: this.page.id })
@@ -192,6 +211,9 @@ export class Sandbox {
       case 'moved': return doc.frame.length ? undefined : this.on.onMoved(m as never)
       case 'missed': return this.on.onMissed()
       case 'pong': return void (this.answered = true)
+      case 'here': return this.on.onHere?.({ ...('p' in m ? { p: m.p, down: Boolean(m.down) } : { v: m.v }), ...(doc.frame.length ? { frame: doc.frame } : {}) })
+      case 'spots': return doc.frame.length || !Array.isArray(m.spots) ? undefined : this.on.onSpots?.(m.spots.map((s: Spot) => ({ who: String(s.who), x: Number(s.x) || 0, y: Number(s.y) || 0 })))
+      case 'strayed': return this.on.onStrayed?.()
       case 'place':
         this.placed?.(m.place)
         return void (this.placed = null)
@@ -204,6 +226,11 @@ export class Sandbox {
           scrollLocked: Boolean(m.scrollLocked),
           contentHidden: Boolean(m.contentHidden),
         })
+      case 'picking': return doc.frame.length ? undefined : this.on.onPicking?.(m.box ?? null)
+      case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80) })
+      case 'sum':
+        for (const tell of this.summed.splice(0)) tell(m.sum as Sum)
+        return
       case 'watching': return this.on.onNotice('You are watching only. Ask the person sharing for control.')
       case 'secret-refused': return this.on.onNotice('Only the person sharing can fill in passwords and card fields.')
       case 'secret':
@@ -254,8 +281,9 @@ export class Sandbox {
       if (head.copy !== this.copy) return
       const doc = this.docs.get(String(head.key).split('|')[0])
       doc?.port.postMessage({ ...head, body: body.slice().buffer })
-    } else if (head.t === 'hide') {
-      for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'hide', selector: head.selector })
+    } else if (head.t === 'hides' && head.page === this.page.id) {
+      this.hides = (head.hides as Hide[]).map(h => h.selector)
+      for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'hides', selectors: this.hides })
     }
   }
 
@@ -306,6 +334,9 @@ export class Sandbox {
     if (changed) this.compare()
   }
 
+  /** One more turn of the wheel where the last one was, in this copy only. */
+  nudge(op: PageOp, inward: boolean): void { this.tell(op.frame ?? [], { t: 'nudge', op, down: inward ? -120 : 120 }) }
+
   private inLog = { ids: new Set<string>(), after: Infinity }
   private compare(): void { if (this.disordered()) this.on.onDisorder() }
 
@@ -341,6 +372,9 @@ export class Sandbox {
 
   private readonly syncs = new Map<number, () => void>()
   private readonly unsent: Message[] = []
+  /** Something was done on the page before this copy opened. */
+  get hasPast(): boolean { return this.done.size > 0 }
+
   /** Until the page shows and has repeated everything it was told so far. */
   sync(): Promise<void> {
     return new Promise(resolve => {
@@ -358,8 +392,29 @@ export class Sandbox {
     this.tell(op.frame, { t: 'draft', op })
   }
 
+  /** Another person's pointer; null once it is gone. Nothing waits for a page that is still opening. */
+  point(who: string, p: Pointer | null): void { if (this.loaded) this.tell([], { t: 'point', who, p }) }
+  /** Scrolls to what another person has in view. */
+  look(v: View, frame: number[] = []): void { if (this.docs.get(frame.join('.'))?.ready) this.tell(frame, { t: 'view', v }) }
+  /** Has the page say what this person has in view. */
+  where(): void { if (this.loaded) this.tell([], { t: 'where' }) }
+
   private placed: ((place: unknown) => void) | null = null
   /** Where this person is on the page: scrolled, focus, caret. */
+  /** The same things are off here as in another copy of the page. */
+  hideAll(like: Sandbox): void { this.hides = like.hides }
+
+  /** The next click takes what is there off the page. */
+  pick(on: boolean): void { this.tell([], { t: 'pick', on }) }
+
+  private summed: Array<(sum: Sum) => void> = []
+  sum(): Promise<Sum> {
+    return new Promise(resolve => {
+      this.summed.push(resolve)
+      this.tell([], { t: 'sum' })
+    })
+  }
+
   place(): Promise<unknown> {
     return new Promise(resolve => {
       this.placed = resolve

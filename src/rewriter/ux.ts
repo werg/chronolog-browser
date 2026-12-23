@@ -76,6 +76,8 @@ const KEEP_HOSTS = [
   'maps.googleapis.com', 'maps.google.com', 'maps.gstatic.com',
   'youtube.com', 'youtube-nocookie.com', 'ytimg.com', 'vimeo.com', 'vimeocdn.com',
   'platform.twitter.com', 'platform.x.com',
+  // A site that checks its visitors first shows nothing at all until its own check has run.
+  'awswaf.com',
 ]
 
 /** Hosts that exist to measure, advertise, replay a session or run a chat or consent widget. */
@@ -138,8 +140,8 @@ const DROP_HOSTS = [
 /** First-party paths that are still only tracking, ads, consent or a tag container. */
 const DROP_PATH = /(?:^|\/)(?:gtag\/js|gtm\.js|ga\.js|analytics\.js|fbevents\.js|hotjar-\d+\.js|clarity\.js|nr-spa-|newrelic|adsbygoogle|prebid(?:\.min)?\.js|gpt\.js|pubads_impl|admanager\.js|pagead\/|pixel\.js|cdn-cgi\/rum|polyfill(?:\.min)?\.js|load-analytics[^/]*|rum-loader[^/]*|rum-custom[^/]*|lux-measurer[^/]*|lux-reporter[^/]*|adfuel[^/]*|otsdkstub[^/]*|consent-banner[^/]*|cookie-banner[^/]*|cookiebanner[^/]*|gtm-snippet[^/]*|analytics\.client[^/]*|ac-analytics[^/]*|data-relay[^/]*|amplitude-libs[^/]*|ueconsent[^/]*|onetrust[^/]*|optanon[^/]*|TrackingService[^/]*|iqadcontroller[^/]*|jsll[^/]*|mparticle[^/]*|slardar[^/]*|chartbeatMab[^/]*|anltcs[^/]*|openx_async[^/]*|[^/]*tea-sdk[^/]*|sentry(?:[.-][^/]*)?|tracker(?:\.[^/]*)?|ampli(?:\.[^/]*)?|ads\.[^/]+\.js|[^/]*recaptcha[^/]*|[^/]*hcaptcha[^/]*|[^/]*turnstile[^/]*|challenge-platform|apw\.js|[^/]*tinypass[^/]*|[^/]*piano[^/]*|[^/]*optimizely[^/]*|[^/]*zephr[^/]*|[^/]*eppo[^/]*|[^/]*flag-config[^/]*|[^/]*launchdarkly[^/]*|[^/]*ldclient[^/]*|[^/]*statsig[^/]*|[^/]*growthbook[^/]*|[^/]*flagsmith[^/]*|[^/]*GoogleOneTap[^/]*|gsi\/[^/]*|swg\/[^/]*|[^/]*dux-portal[^/]*|[^/]*chat-widget[^/]*|[^/]*zeotap[^/]*|[^/]*marfeel[^/]*)(?:$|[/?#])/i
 
-/** First-party challenge and paywall loaders that do not sit on a vendor host. */
-const DROP_ACCESS = /\/(?:cdn-cgi\/challenge|_fs-ch-[^/]+\/|__challenge_[^/]+\/|c3650cdf-216a-4ba2-80b0-9d6c540b105e)/i
+/** First-party paywall and fraud loaders that do not sit on a vendor host. A site's own check of its visitors stays: until it has run, that is the whole page. */
+const DROP_ACCESS = /\/(?:cdn-cgi\/challenge|_fs-ch-[^/]+\/|c3650cdf-216a-4ba2-80b0-9d6c540b105e)/i
 
 const DROP_DIR = /\/(?:metrics\/(?:ac-analytics|data-relay)|assets\/consent|cookies\/js|rcs_tracking-service|rcs_data-tracking|tiktok_privacy_protection_framework|tiktok-cookie-banner)\//i
 

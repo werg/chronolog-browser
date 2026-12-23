@@ -1,6 +1,6 @@
 # Chronolog Browser
 
-Use one website together. Everyone in a Chronolog room runs their own live copy of the page, so it is sharp, responds at once and costs far less data than a screen share. What people click and type is passed on and happens in every copy. A session can be recorded and played back later, or leave no trace.
+Use one website together: look for a place to stay, find it on the map, go through a feed in a meeting. Everyone in a Chronolog room runs their own live copy of the page, so it is sharp, responds at once and costs far less data than a screen share. What people click and type is passed on and happens in every copy, and everyone sees where the others point. A session can be recorded and played back later, or leave no trace.
 
 It is a view inside another app, such as a call or a Chronolog OS Desktop, plus a small companion program on the computer of whoever shares.
 
@@ -17,7 +17,7 @@ npm link      # puts `chronolog-browser` on your PATH
 chronolog-browser share https://example.com
 ```
 
-Then open the shared browser in your call or Desktop, on the same computer, and enter the code the program prints. Share from Chrome or Edge. Firefox should work but is not tested, and Safari blocks the connection to the program.
+Then open the shared browser in your call or Desktop, on the same computer, and enter the code the program prints. The view also puts the command together for you: name the site, and say whether your account there may be used. Share from Chrome or Edge. Firefox should work but is not tested, and Safari blocks the connection to the program.
 
 | You want to | Use |
 | --- | --- |
@@ -29,6 +29,29 @@ Then open the shared browser in your call or Desktop, on the same computer, and 
 | Share a site on your own network | `--allow-private-net` |
 | Pretty-print shared scripts so others can read them | `--readable` |
 | Keep the fast rewrite-only share path | `--fast` (default) |
+
+## Get it ready, then show it
+
+Sharing starts with the page for you alone; the others read that you are getting it ready. Answer the cookie box, close the pop-ups, sign in, go where you want to begin. Then press **Show everyone**.
+
+- **The others get that very page**, not a new one: their copies repeat what you did on it, so what you closed is closed and what you filled in is filled in. This goes into the recording too.
+- **What came before stays yours:** pages you opened on the way are neither shared nor recorded.
+- **If you typed a password on the page**, nobody could repeat that. It then opens anew for everyone, signed in, and what you typed there is dropped.
+- **They see it once it is as you have it.** Until their copy has repeated everything, they read that it is opening.
+- **You hear whether it arrived.** Each copy is compared with yours. One that came out different opens again by itself, and if that does not help, you are told whose it is.
+- **Prepare** takes you back there at any time, for the next site.
+
+## Looking at it together
+
+- **Pointers.** You see where everyone points, with their name, and a ring where they press. Under **People** you can keep yours to yourself.
+- **Following.** Whoever comes scrolls along with the person sharing. Scroll by yourself and you are free; **Follow** takes you back, to anyone you like. It goes by what is on the page, so it works between windows of different sizes.
+- **Bring everyone here** scrolls everyone to what you have in view. If copies went apart, as maps can, the page opens again for everyone at the address yours has now.
+- **Maps.** Dragging and zooming with the wheel move the map for everyone. Scrolling a page with the wheel stays your own.
+- **Clean up.** Anyone who may click can point at something that annoys, and it is gone for everyone; the same list puts it back. What has a name of its own on the page stays off on the whole site while you share.
+- **The address bar** also takes words to search for.
+- **People** shows who is here. Who may only watch can still point, and can **Ask for control**.
+
+Pointers and scrolling go over the direct links only. They are never recorded.
 
 ## Recorded, or not
 
@@ -52,7 +75,7 @@ A recording is the page itself, not a video: it runs again in the same sandbox, 
 
 1. **The companion loads the site** and rewrites its HTML, CSS and scripts so that they run in a sandbox. Each file goes to each person once.
 2. **Every copy is live.** It runs the site's own scripts and asks the site for data by itself. Its requests go through the hoster's computer. Copies that ask for the same thing within three seconds share one answer.
-3. **Actions are shared.** Clicks, typing, drawing and navigation are anchored to page elements and put in one order for everyone: the room's log, or the hoster's tab when nothing is recorded. Letters also travel over the direct link while you type; a stretch of typing is one entry. Scrolling, hovering and selecting text stay private.
+3. **Actions are shared.** Clicks, typing, drawing and navigation are anchored to page elements and put in one order for everyone: the room's log, or the hoster's tab when nothing is recorded. Letters also travel over the direct link while you type; a stretch of typing is one entry. Pointers and scrolling go over the direct link only, and into no log. Selecting text stays private.
 4. **A submission reaches the site once**, from the copy of whoever made it, and everyone gets that answer.
 5. **Someone who comes later** opens the same page, with the answers the hoster's copy got, and repeats the actions so far. After that their copy is live too.
 
@@ -66,12 +89,12 @@ You see your own click at once, before its place in the order is known. If someo
 
 They may. A feed can load other posts for you than for me. If someone uses something your copy does not have, **Catch up** appears; it opens the page again as it is for the others.
 
-**Just me** lets you use the page alone for a while. Your copy stays as it is, what you do is not shared, and nothing is submitted. Links and the address bar lead only you. Switch it off to be back with the others at once.
+**Just me** lets you use the page alone for a while. Your copy stays as it is, what you do is not shared, nor where you point or scroll, and nothing is submitted. Links and the address bar lead only you. Switch it off to be back with the others at once.
 
 ## Who may do what
 
 - **People** decides who may click and type and who may only watch.
-- **Submissions by others wait for you**: **Allow once**, **Allow here** or **Deny**. This covers requests that may change something. A site that changes things on a plain GET request is not caught.
+- **Submissions by others wait for you**: **Allow once**, **Always allow here** or **Deny**. This covers requests that may change something. A site that changes things on a plain GET request is not caught.
 - **Passwords and card fields** are never sent or logged, and only the hoster can fill them in.
 - **Where you are signed in**, others get only what your own copy asked for too, and parts of their page can stay empty. Under **People** you can let their copies load from a site with your account. Their pages then work fully, but someone who tampers with their copy could read anything that account can see there.
 
@@ -88,7 +111,12 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 ## Limits
 
 - **Half-typed text:** if someone clicks a button that reads a field while another person is still typing in it, what it reads can differ for a moment, until the copies settle on the agreed order.
-- **Not shared:** video position, wheel zoom, native drag and drop, and file uploads.
+- **Not shared:** video position, zooming with two fingers on a touch screen, native drag and drop, and file uploads. Pointers do not show inside embedded pages.
+- **Maps** zoom by each copy's own clock. A copy that ends up a step off corrects itself, if the map writes its zoom into the address. Otherwise **Bring everyone here** puts it right.
+- **Real sites** differ, and change without notice. Tried with two people and no sign-in in December 2026: Google Maps, Airbnb (search and a listing), Booking.com (search results) and a Bluesky profile looked the same on both screens. They took 20 to 50 seconds to open for the person sharing, on a busy computer, and 5 to 18 more for the other. On Google Maps, small things around the map can differ, such as the traffic box. **OpenStreetMap does not work:** its servers refuse the map pictures, because the companion gives itself out as an ordinary browser.
+- **Answering a cookie box** may be a submission to the site. When someone else than the person sharing answers it, that waits to be allowed, and until then the box can come back. Better answer it while getting the page ready.
+- **Sites that check their visitors** run that check in the shared page, as in any browser. Some turn the page away, and then it cannot be shared.
+- **Following** goes by where things are on the page. Where a feed shows you other posts than me, it leads to the same spot, not the same post.
 - **Storage starts from the hoster's.** Copies open with the hoster's `localStorage` and `sessionStorage`. Later writes from the hoster's copy are kept for the next open. IndexedDB does not survive a reload.
 - **Recordings** stop taking in contents after 96 MB per page. A page that draws from the time or chance outside the usual browser functions can look different when played back.
 - **A second tab of the hoster's browser profile** cannot follow, since a device does not link to itself.

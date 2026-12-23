@@ -5,10 +5,10 @@
 import { randomBytes, randomInt } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
-import type { ApprovalDecision, PageHead } from '../types.js'
+import type { ApprovalDecision, Hide, PageHead } from '../types.js'
 import { encodeFrame, type Frame, type Head } from '../shared/wire.js'
 import { RewriteService } from '../rewriter/rewrite-service.js'
-import { questionOf } from '../shared/requests.js'
+import { digest, questionOf } from '../shared/requests.js'
 import { Fetcher, type FetcherOptions, type SiteResponse } from './fetcher.js'
 import { pack, Site, type AssetKind, type Blob_ } from './site.js'
 
@@ -23,7 +23,7 @@ const TWIN_MS = 10_000
 const MAX_SOCKETS = 256
 const MAX_SOCKET_LOG = 5_000
 
-interface Answer { response: Promise<SiteResponse>; atMs: number; /** Copies that have it. */ given: Set<string>; /** Server-sent events so far. */ live?: Live }
+interface Answer { response: Promise<SiteResponse>; atMs: number; /** Of what was submitted. */ sign: string; /** Copies that have it. */ given: Set<string>; /** Server-sent events so far. */ live?: Live }
 interface Live { parts: Uint8Array[]; done: boolean; more: Set<() => void> }
 interface Record_ {
   /** What the hoster's copy got, in order; for submissions, what everyone got. */
@@ -62,7 +62,8 @@ interface OpenPage {
   /** Embedded documents opened just now. */
   frames: Map<string, { atMs: number; made: ReturnType<Site['document']> }>
   /** Leftover overlays the hoster hid for everyone. */
-  hides: string[]
+  /** Taken off here. What has a name of its own stays off on the whole site. */
+  hides: Hide[]
 }
 
 export interface CompanionOptions extends FetcherOptions {
@@ -80,6 +81,12 @@ export class Companion extends EventEmitter {
   private readonly site: Site
   private page: OpenPage | null = null
   private opening = 0
+  /** Only the hoster has the page: to answer cookie boxes, close pop-ups and sign in before anyone looks. */
+  private preparing = true
+  /** The next page to open is for everyone. */
+  private showing = false
+  /** What the hoster took off the pages of a site, for as long as this runs. */
+  private readonly hidden = new Map<string, Hide[]>()
   /** The pages of members who browse by themselves for now. */
   private readonly alone = new Map<string, OpenPage>()
   /** Which blobs each member's tab already has. */
@@ -88,7 +95,7 @@ export class Companion extends EventEmitter {
   constructor(private readonly options: CompanionOptions) {
     super()
     this.fetcher = new Fetcher(options)
-    this.rewriter = new RewriteService(2, Boolean(options.readable))
+    this.rewriter = new RewriteService(4, Boolean(options.readable))
     this.site = new Site(this.fetcher, this.rewriter, Boolean(options.readable))
     this.fetcher.on('ask', approval => this.send('', { t: 'ask', approval }))
     this.fetcher.on('answered', id => this.send('', { t: 'answered', id }))
@@ -110,15 +117,26 @@ export class Companion extends EventEmitter {
   }
 
   private show(peer: string): void {
+    if (peer && this.preparing) return this.send(peer, { t: 'preparing' })
     if (!this.page) return
     const { head, html, blobs } = this.page
     this.give(peer, blobs)
-    this.send(peer, { t: 'page', page: head, gz: html.gz }, html.bytes)
-    for (const selector of this.page.hides) this.send(peer, { t: 'hide', selector })
+    this.send(peer, { t: 'page', page: head, gz: html.gz, preparing: this.preparing }, html.bytes)
+    this.tellHides(peer)
   }
+
+  /** Sharing ended. Whoever shares next, also the same person, has the page alone first. */
+  stopped(): void { this.fetcher.hoster = '' }
 
   /** The hoster's tab connected, or connected again. */
   attach(hoster: string): void {
+    if (this.fetcher.hoster !== hoster) {
+      this.preparing = true
+      this.showing = false
+      const old = this.page
+      this.page = null
+      this.release(old)
+    }
     this.fetcher.hoster = hoster
     this.members.clear()
     this.leaveAll()
@@ -130,14 +148,57 @@ export class Companion extends EventEmitter {
     url: string; method?: string; headers?: Record<string, string>; body?: Uint8Array | null; op?: string | null; author?: string; from?: string
   }): Promise<void> {
     const turn = ++this.opening
-    this.broadcast({ t: 'opening', url })
+    if (this.preparing) this.send('', { t: 'opening', url })
+    else this.broadcast({ t: 'opening', url })
     const made = await this.site.document({ url, method, headers, body, op, author, from: from ?? this.page?.head.url ?? url, navigation: true })
     if (turn !== this.opening) return
+    if (this.showing) this.preparing = this.showing = false
     const old = this.page
     this.page = this.fresh(made, author)
     this.release(old)
     for (const peer of this.members.keys()) this.show(peer)
     this.emit('opened', this.page.head.url)
+  }
+
+  /**
+   * On: the hoster gets a page of their own at `url`, and the others wait. Off: that page is for everyone
+   * from now on, or what is at `url` where they could not repeat what the hoster did.
+   */
+  private async prepare(on: boolean, url: string, author: string): Promise<void> {
+    if (url) this.options.guard.checkUrl(url)
+    if (on || !url) {
+      this.preparing = on
+      this.showing = false
+      for (const peer of this.members.keys()) if (peer) this.show(peer)
+      if (!url) return
+    } else this.showing = true
+    try {
+      await this.open({ url, author })
+    } catch (err) {
+      this.showing = false
+      throw err
+    }
+  }
+
+  private tellHides(peer: string): void {
+    if (this.page) this.send(peer, { t: 'hides', page: this.page.head.id, hides: [...(this.hidden.get(new URL(this.page.head.url).origin) ?? []), ...this.page.hides] })
+  }
+
+  /** Takes something off the page for everyone, or puts it back. */
+  private hide(selector: string, label: string, by: string, off: boolean): void {
+    const { page } = this
+    if (!page || !selector || /[{}<]/.test(selector)) return
+    const { origin } = new URL(page.head.url)
+    const site = this.hidden.get(origin) ?? []
+    this.hidden.set(origin, site.filter(h => h.selector !== selector))
+    page.hides = page.hides.filter(h => h.selector !== selector)
+    if (off) {
+      // A mere position would hit something else on the site's next page.
+      const list = /nth-of-type/.test(selector) ? page.hides : this.hidden.get(origin)!
+      if (list.length >= 20) return
+      list.push({ selector, label, by })
+    }
+    for (const peer of this.members.keys()) if (!peer || !this.preparing) this.tellHides(peer)
   }
 
   private fresh(made: Awaited<ReturnType<Site['document']>>, by: string): OpenPage {
@@ -179,7 +240,7 @@ export class Companion extends EventEmitter {
 
   /** The page a request belongs to, if this member has it open. */
   private pageOf(peer: string, head: Head): OpenPage | null {
-    if (this.page?.head.id === head.page) return this.page
+    if (this.page?.head.id === head.page) return peer && this.preparing ? null : this.page
     const own = this.alone.get(peer)
     return own?.head.id === head.page ? own! : null
   }
@@ -244,7 +305,7 @@ export class Companion extends EventEmitter {
           return this.leave(peer)
         case 'alone': {
           if (!head.on) return this.leave(peer)
-          if (!this.page) return
+          if (!this.page || this.preparing) return
           this.alone.set(peer, this.page)
           for (const { users } of this.page.sockets) {
             const user = users.get(`${peer} ${Number(head.copy)}`)
@@ -261,20 +322,15 @@ export class Companion extends EventEmitter {
           const url = str(head.url)
           this.options.guard.checkUrl(url)
           if (head.alone) return await this.openAlone(peer, str(head.author), url)
+          if (peer && this.preparing) return
           return await this.open({
             url, method: str(head.method, 20) || 'GET', headers: head.type ? { 'content-type': str(head.type, 300) } : {},
             body: body.length ? body : null, op: str(head.op, 80) || null, author: str(head.author),
           })
         }
+        case 'prepare': return peer ? undefined : await this.prepare(Boolean(head.on), str(head.url), str(head.author))
         case 'decide': return peer ? undefined : this.fetcher.decide(str(head.id), head.decision as ApprovalDecision)
-        case 'hide': {
-          if (peer || !this.page) return
-          const selector = str(head.selector, 200).trim()
-          if (!selector || /[{}<>]/.test(selector) || this.page.hides.includes(selector) || this.page.hides.length >= 20) return
-          this.page.hides.push(selector)
-          this.broadcast({ t: 'hide', selector })
-          return
-        }
+        case 'hide': return peer && this.preparing ? undefined : this.hide(str(head.selector, 400).trim(), str(head.label, 80), str(head.author), Boolean(head.off))
         case 'asset': return await this.asset(peer, head)
         case 'fetch': return await this.answer(peer, head, body)
         case 'document': {
@@ -359,6 +415,13 @@ export class Companion extends EventEmitter {
 
     // Repeating the past: what the hoster's copy got then.
     let answer: Answer | undefined = writes && op ? record.answers[0] : Number.isInteger(head.n) && Number(head.n) >= 0 ? record.answers[Number(head.n)] : undefined
+    // What a page submits by itself later on was submitted before this copy opened, if the hoster had the page
+    // for longer: then that is the answer here, too.
+    const sign = writes ? digest(body) : ''
+    if (!answer && writes && !op && peer) {
+      const left = record.answers.filter(a => !a.given.has(who))
+      answer = left.find(a => a.sign === sign) ?? left[0]
+    }
     const { recent } = record
     if (!answer && !(writes && !peer) && recent && !recent.given.has(who) && Date.now() - recent.atMs < (writes ? SPEAKER_MS : TOGETHER_MS) && (writes || recent.atMs >= page.changedAt)) answer = recent
     if (!answer && writes && (op ? !head.mine : peer)) {
@@ -371,7 +434,7 @@ export class Companion extends EventEmitter {
       if (!answer) return this.send(peer, { t: 'reply', id: head.id, status: 504, error: 'Not submitted' })
     }
     if (!answer) {
-      const made: Answer = answer = { atMs: Date.now(), given: new Set(), response: this.fetcher.fetch(request) }
+      const made: Answer = answer = { atMs: Date.now(), sign, given: new Set(), response: this.fetcher.fetch(request) }
       record.recent = made
       if (writes) record.answers.push(made)
       for (const tell of [...record.wanted]) tell(made)

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Rewrites scripts off the main thread, so that a large bundle does not hold up everyone's input.
 import { Worker } from 'node:worker_threads'
-import type { RewriteJsOptions, RewriteJsResult } from './js-rewriter.js'
+import { fallbackRewrite, type RewriteJsOptions, type RewriteJsResult } from './js-rewriter.js'
 import { relaxWallFlags } from './ux.js'
 
-/** Parsing takes about 75 times a script's size in memory, so larger ones run as they are. */
-export const MAX_REWRITE_CHARS = 10_000_000
+/** Parsing takes about 75 times a script's size in memory. Larger ones are only searched for the page's address. Apps of 10 MB exist. */
+export const MAX_REWRITE_CHARS = 30_000_000
 
 interface Waiting { resolve(result: RewriteJsResult): void; fallback: RewriteJsResult }
 
@@ -19,7 +19,8 @@ export class RewriteService {
   rewrite(code: string, options: RewriteJsOptions): Promise<RewriteJsResult> {
     const relaxed = relaxWallFlags(code)
     const fallback: RewriteJsResult = { code: relaxed, changed: relaxed !== code, parseFailed: true, imports: [] }
-    if (this.closed || code.length > MAX_REWRITE_CHARS) return Promise.resolve(fallback)
+    if (this.closed) return Promise.resolve(fallback)
+    if (code.length > MAX_REWRITE_CHARS) return Promise.resolve({ ...fallback, code: fallbackRewrite(relaxed), changed: true })
     if (this.workers.length < this.size) this.start()
     const lane = this.workers.reduce((a, b) => (b.jobs.size < a.jobs.size ? b : a))
     return new Promise(resolve => {

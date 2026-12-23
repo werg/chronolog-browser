@@ -13,7 +13,7 @@ export const imports = { ...myImports, ...browserImports };
 export const topics = { ...myTopics, ...browserTopics };
 ```
 
-An app that is already deployed must publish this binding before the view works. Until then the view says it is not set up in this room.
+Publish this binding before the view is used. Until then the view says it is not set up in this room.
 
 Mount the view:
 
@@ -36,7 +36,8 @@ view.destroy();
 | `links` | `attachment.rtc` of a page, or anything with its `peers`, `getPeer`, `onPeer` and `connect`. Without it only the hoster sees the page |
 | `topic` | If you bind the reducer under another name than `browser` |
 | `isPublic` | Only if your session cannot say who reads the room. While that is unknown, the view warns before sharing |
-| `command` | The command shown to whoever wants to share |
+| `command` | The command shown to whoever wants to share. If it has `https://example.com` in it, the view asks for the site and puts it there |
+| `search` | Where words typed into the address bar are looked up, with `%s` for the words. DuckDuckGo by default |
 
 The view is one file with no imports. It works in a Shadow DOM and follows `--ds-*` design tokens. An app that cannot install the package can copy it:
 
@@ -50,8 +51,10 @@ npm run build && node scripts/vendor-into.mjs ../my-app/vendor
 
 1. Someone runs `chronolog-browser share https://example.com` on their computer and types the code into the view.
 2. They choose **Record it** or **Do not record**. Members with write access join; in a public room they choose **Join in** first.
-3. Their tabs open two streams to the hoster's tab, `app:browser` and `app:browser-bulk`. The page comes over those.
-4. Every action gets its place in one order, and every copy ends up as if all had happened in that order.
+3. Whoever shares has the page alone until they press **Show everyone**. The program on their computer keeps it from the others until then, and nothing of it goes into the log.
+4. The others' tabs open two streams to the hoster's tab, `app:browser` and `app:browser-bulk`. The page comes over those.
+5. Every action gets its place in one order, and every copy ends up as if all had happened in that order.
+6. Pointers, scrolling and who is here go over the same streams, and nowhere else.
 
 | | Recorded | Not recorded |
 | --- | --- | --- |

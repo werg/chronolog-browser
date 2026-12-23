@@ -85,6 +85,7 @@ async function main(): Promise<void> {
   shared.on('stopped', () => void stop())
   process.on('SIGINT', () => void stop())
   process.on('SIGTERM', () => void stop())
+  if (login && opt.profile) console.log(`Sign in in the window that opened, if you are not signed in there yet. Nobody else sees that window.\n`)
   console.log(`Code: ${shared.code.slice(0, 4)} ${shared.code.slice(4)}${port === 4174 ? '' : `   Port: ${shared.port}`}
 
 Open the shared browser in your call or Desktop on this computer and enter it there.`)

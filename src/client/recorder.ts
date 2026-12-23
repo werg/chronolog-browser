@@ -57,6 +57,8 @@ export class Recorder {
   private fresh: string[] = []
   private saving: Promise<unknown> = Promise.resolve()
   private secret = false
+  /** Only the hoster has the page so far: nothing of it goes into the log until they show it. */
+  private held = false
 
   constructor(
     private readonly store: ContentStore,
@@ -74,17 +76,18 @@ export class Recorder {
     const frame = encodeFrame(head, body)
     this.total += frame.length
     if (this.total > MAX_PAGE_BYTES) {
-      this.save()
+      this.pause()
       this.page = null
       return this.failed('This page is too large to record any further. It goes on, but playing it back ends here.')
     }
     this.waiting.push(frame)
     this.bytes += frame.length
-    if (this.bytes > PACK_BYTES) return this.save()
+    if (this.bytes > PACK_BYTES && !this.held) return this.save()
     this.plan(this.soon || this.now < 30_000)
   }
 
   private plan(soon: boolean): void {
+    if (this.held) return
     if (this.timer && !soon) return
     if (this.timer && this.soon) return
     if (this.timer) clearTimeout(this.timer)
@@ -114,8 +117,22 @@ export class Recorder {
   /** Cookies scripts may read are often sign-ins too. */
   private without<T extends DocumentHead>(head: T): T { return this.isPersonal(head.url) ? { ...head, cookies: [], storage: { local: {}, session: {} } } : head }
 
-  open(page: PageHead, html: Uint8Array, gz: boolean): void {
+  /** Ends the page here. One that was never shown leaves nothing behind. */
+  pause(): void {
+    if (this.held) this.waiting = this.fresh = []
     this.save()
+    this.page = null
+  }
+
+  /** The page is for everyone now, with all that came so far. */
+  release(): void {
+    this.held = false
+    this.hurry()
+  }
+
+  open(page: PageHead, html: Uint8Array, gz: boolean, held: boolean): void {
+    this.pause()
+    this.held = held
     this.page = page
     this.total = 0
     this.secret = false
@@ -184,8 +201,7 @@ export class Recorder {
 
   /** The rest goes into the log. */
   async close(): Promise<void> {
-    this.save()
-    this.page = null
+    this.pause()
     await this.saving
   }
 }

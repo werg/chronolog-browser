@@ -33,6 +33,17 @@ export function digest(bytes: Uint8Array): string {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36)
 }
 
+/** What a submission is about, where a site sends all of them to one address. */
+function subjectOf(url: string, body: Uint8Array | undefined): string {
+  const inUrl = /[?&](?:operationName|opname|operation)=([^&#]+)/i.exec(url)?.[1]
+  if (inUrl) return inUrl
+  if (!body?.length || body.length > 1_000_000) return ''
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
+    return (Array.isArray(parsed) ? parsed : [parsed]).map(q => String((q as { operationName?: unknown } | null)?.operationName ?? '')).join().slice(0, 200)
+  } catch { return '' }
+}
+
 export interface Question { /** The same question again is another turn of this. */ key: string; /** Where its body was left out. */ loose: string; writes: boolean }
 
 /** What a copy asks for. Submissions are told apart by the action behind them: their bodies differ between copies, and may hold secrets. */
@@ -42,6 +53,6 @@ export function questionOf(head: Head, body: Uint8Array | undefined): Question {
   if (head.t === 'document') return { key: `document ${url} ${head.inline ? digest(body ?? new Uint8Array(0)) : ''}`, loose: `document ${url}`, writes: false }
   const method = String(head.method ?? 'GET').toUpperCase()
   const path = url.split('?')[0]
-  if (changesSomething({ method, body: body ?? null })) return { key: `${head.op ?? ''} ${method} ${path} ${head.op ? Number(head.k) || 0 : ''}`, loose: `${head.op ?? ''} ${method} ${path}`, writes: true }
+  if (changesSomething({ method, body: body ?? null })) return { key: `${head.op ?? ''} ${method} ${path} ${head.op ? Number(head.k) || 0 : subjectOf(url, body)}`, loose: `${head.op ?? ''} ${method} ${path}`, writes: true }
   return { key: `${method} ${url} ${body?.length ? digest(body) : ''}`, loose: `${method} ${path}`, writes: false }
 }

@@ -13,7 +13,9 @@ export interface Anchor {
   host?: Anchor
 }
 
-export type OpKind = 'click' | 'text' | 'check' | 'select' | 'key' | 'drag' | 'back'
+export type OpKind = 'click' | 'text' | 'check' | 'select' | 'key' | 'drag' | 'wheel' | 'back'
+
+export type Px = 'corner' | 'middle'
 
 /** One finished action, as it stands in the log. */
 export interface PageOp {
@@ -34,16 +36,39 @@ export interface PageOp {
   key?: string
   /** Modifier keys: Ctrl 1, Meta 2, Shift 4, Alt 8. */
   mods?: number
-  /** `click`: where inside the element, 0..1, or in pixels with `px`. */
+  /** `click`: where inside the element, 0..1, or in pixels as `px` says. */
   x?: number
   y?: number
-  /** `drag`: x and y in turn, from press to release, measured like a click. */
+  /** `drag`: x and y in turn, from press to release, measured like a click. `wheel`: how far across, how far down, and ms since the turn before. */
   path?: number[]
-  px?: boolean
+  /** Pixels from the upper left corner, or from the middle: that is what a map keeps in place in windows of other sizes. */
+  px?: Px
   seq?: number
   author?: string
   atMs?: number
 }
+
+/** Where someone points: a place in an element, 0..1 each way. On a canvas also its size, as maps keep their middle. */
+export interface Pointer { at: Anchor; x: number; y: number; w?: number; h?: number }
+
+/** What someone has in view: a point of an element, and how far down the window it is. */
+export interface View {
+  /** What scrolls, if not the page. */
+  scroller: Anchor | null
+  ref: Anchor | null
+  /** Where in `ref`, and where in the window, 0..1. */
+  in: number
+  down: number
+  /** How far it is scrolled of all it can, 0..1: where `ref` is not to be found. */
+  top: number
+  left: number
+}
+
+/** Something taken off the page for everyone. */
+export interface Hide { selector: string; /** What it said, for people. */ label: string; /** Device that did it. */ by: string }
+
+/** What a copy shows, to tell whether two show the same: its lines of text, shortened, and what lies over them. */
+export interface Sum { lines: string[]; over: string[] }
 
 export type SeatRole = 'controller' | 'viewer'
 

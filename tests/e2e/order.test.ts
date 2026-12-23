@@ -44,7 +44,7 @@ for (const record of [true, false]) {
     await t.test('one goes back in the page while the other clicks', async () => {
       await frameOf(ada).locator('#push').click()
       await same('pushed')
-      await Promise.all([frameOf(ada).locator('#count').click(), bob.getByRole('button', { name: 'Back' }).click(), frameOf(bob).locator('#save').click()])
+      await Promise.all([frameOf(ada).locator('#count').click(), bob.getByRole('button', { name: 'Back', exact: true }).click(), frameOf(bob).locator('#save').click()])
       await ada.getByRole('button', { name: 'Allow once' }).click({ timeout: 10_000 })
       await same('one state')
       assert.equal(site.counts['POST /api/save'], 1, 'starting over submits nothing again')

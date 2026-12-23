@@ -21,7 +21,9 @@ test('the hoster can hide a leftover overlay for every copy', { timeout: 60_000 
     await until(async () => (await frameOf(page).locator('#acme-gate').count()) > 0, 'overlay')
   }
 
-  const hide = ada.getByRole('button', { name: /^Hide / })
+  // Offered, not laid over the page
+  await ada.getByRole('button', { name: /^Take something off the page/ }).click()
+  const hide = ada.getByRole('button', { name: /^Take “/ })
   await until(async () => (await hide.count()) > 0, 'hoster leftover')
   await hide.first().click()
 

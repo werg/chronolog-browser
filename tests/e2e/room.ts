@@ -73,8 +73,8 @@ export interface TestRoom {
   readonly share: Share
   readonly said: string[]
   open(name: string): Promise<Page>
-  /** `record: false`: without a trace in the log. */
-  pair(page: Page, options?: { code?: string; record?: boolean }): Promise<void>
+  /** `record: false`: without a trace in the log. `show: false`: the page stays the hoster's until they show it. */
+  pair(page: Page, options?: { code?: string; record?: boolean; show?: boolean }): Promise<void>
   /** Members of a call are linked long before someone shares. */
   linked(...pages: Page[]): Promise<void>
   close(): Promise<void>
@@ -196,7 +196,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
       await page.locator('.cb-shared[aria-busy="false"]').waitFor({ timeout: 30_000 })
       return page
     },
-    async pair(page, { code = shared.code, record = true } = {}) {
+    async pair(page, { code = shared.code, record = true, show = code === shared.code } = {}) {
       await page.getByText('Port', { exact: true }).click()
       await page.getByLabel('Port').fill(String(shared.port))
       await page.getByLabel('Pairing code').fill(code)
@@ -204,6 +204,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
       const warned = page.locator('.warn input')
       if (await warned.count()) await warned.check()
       await page.getByRole('button', { name: 'Start sharing' }).click()
+      if (show) await page.getByRole('button', { name: /^Share this page as it is now/ }).click()
     },
     async linked(...pages) {
       await Promise.all(pages.map(p => p.waitForFunction(n => (globalThis as unknown as { app: LogApplicationSession }).app.peers.list().length >= n, pages.length - 1, { timeout: 30_000 })))
