@@ -72,7 +72,7 @@ async function main(): Promise<void> {
   const login = lends ? await openLogin({ profile: opt.profile ?? null, cdp: opt.cdp ?? null, url: [...loginOrigins.keys()][0] }) : null
 
   if (opt.readable && opt.fast) throw new UsageError('Use either --readable or --fast')
-  const shared = await share({ url, port, guard, login, loginOrigins, ask: !opt['no-write-approval'], readable: Boolean(opt.readable) })
+  const shared = await share({ url, port, guard, login, loginOrigins, ask: !opt['no-write-approval'], readable: Boolean(opt.readable), keepIn: join(homedir(), '.chronolog-browser/kept.json') })
   let stopping = false
   const stop = async (): Promise<void> => {
     if (stopping) process.exit(0) // a second Ctrl+C does not wait

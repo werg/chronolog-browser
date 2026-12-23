@@ -71,7 +71,10 @@ If the hoster reloads, the program keeps the page and the same code reconnects. 
 ```js
 import { share } from 'chronolog-browser/companion';
 
-const shared = await share({ url: 'https://example.com' });
+const shared = await share({
+  url: 'https://example.com',
+  keepIn: '/home/ada/.my-app/kept.json',   // optional: clean-ups and cookie choice, for the next time
+});
 console.log(shared.code, shared.port);   // to enter in the view
 await shared.close();
 ```

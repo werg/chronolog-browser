@@ -4,7 +4,8 @@
 // port to the view outside, and turns what the person does into anchored actions.
 //
 // Compiled to one self-contained script and written into the frame.
-import type { Anchor, DocumentHead, PageOp, Pointer, Px, Sum, View } from '../types.js'
+import type { Anchor, Cover, DocumentHead, PageOp, Pointer, Px, Sum, View } from '../types.js'
+import { aboutCookies, refuses } from '../shared/consent.js'
 import { digest } from '../shared/requests.js'
 import { rewriteHtml } from '../rewriter/html-rewriter.js'
 import { rewriteJsDetailed } from '../rewriter/js-rewriter.js'
@@ -1708,7 +1709,7 @@ type Bag = Record<PropertyKey, any>
       typed(e, c)
     }
     /** Watching only: the page scrolls, and nothing else happens to it. */
-    let may = { act: true, secrets: true }
+    let may = { act: true, secrets: true, refuse: false }
 
     // ---- Pointing at something that should go ----
     let picking = false
@@ -1722,9 +1723,10 @@ type Bag = Record<PropertyKey, any>
     }
     /** A pop-up goes as a whole, not the word in it that was hit. */
     const wholeOf = (el: Element): Element => layerOf(el, /^(?:fixed|sticky)$/) ?? el
+    const above = (n: Element): Element | null => n.parentElement ?? (n.getRootNode() as ShadowRoot).host ?? null
     /** What lies over the page and holds this. */
     const layerOf = (el: Element, positions: RegExp): Element | null => {
-      for (let n: Element | null = el; n && !contentRoot(n); n = n.parentElement) {
+      for (let n: Element | null = el; n && !contentRoot(n); n = above(n)) {
         if (n.matches('[role="dialog"],[role="alertdialog"],dialog,[aria-modal="true"]') || positions.test(getComputedStyle(n).position)) return n
       }
       return null
@@ -2442,6 +2444,81 @@ type Bag = Record<PropertyKey, any>
         if (n < 20 && el.isConnected && el.getClientRects().length && layer.outerHTML === before) expect(o)
       }, 500)
     }
+    // ---- Cookie boxes, answered with only what is necessary ----
+    const labelOf = (el: Element): string => (el instanceof HTMLInputElement ? el.value : el.textContent?.trim() || el.getAttribute('aria-label') || '')
+    const wordsOf = (el: Element): string => (el as HTMLElement).innerText || el.textContent || ''
+    /** The box a button belongs to, if it is one that asks about cookies. */
+    const cookieBoxOf = (el: Element): Element | null => {
+      const layer = layerOf(el, /^(?:fixed|sticky)$/)
+      if (layer && aboutCookies(wordsOf(layer))) return layer
+      for (let n: Element | null = el; n && !contentRoot(n); n = above(n)) {
+        if (/cookie|consent|gdpr/i.test(`${n.id} ${n.getAttribute('class') ?? ''}`) && aboutCookies(wordsOf(n))) return n
+      }
+      // Some sites ask on a page of its own.
+      return /consent/i.test(`${here.href} ${el.closest('form')?.getAttribute('action') ?? ''}`) && aboutCookies(wordsOf(document.body)) ? document.body : null
+    }
+    const answered = new WeakMap<Element, number>()
+    let seeking = false
+    const seekBoxes = async (): Promise<void> => {
+      if (seeking) return
+      seeking = true
+      // Boxes come within seconds, or not at all.
+      const until = performance.now() + 60_000
+      await (settled ??= quiet(300, 6000))
+      for (; may.refuse && performance.now() < until; await new Promise(r => realSetTimeout(r, 700))) {
+        // What was done before is repeated first, and nobody is interrupted.
+        if (catchingUp || edit || performance.now() - actedAt < 1000 || !document.body) continue
+        try {
+          const roots: ParentNode[] = [document, ...[...shadows].filter(s => s.mode === 'open' && s.host.isConnected)]
+          const el = roots.flatMap(r => [...r.querySelectorAll('button,[role="button"],a,input[type="submit"],input[type="button"]')])
+            .find(b => refuses(labelOf(b)) && !b.hasAttribute('aria-expanded') && (answered.get(b) ?? 0) < 3 && b.getClientRects().length && getComputedStyle(b).visibility === 'visible' && cookieBoxOf(b))
+          if (!el) continue
+          answered.set(el, (answered.get(el) ?? 0) + 1)
+          const o: PageOp = { opId: newId(), pageId: page.id, kind: 'click', at: anchorOf(el), x: 0.5, y: 0.5 }
+          say('op', o)
+          post({ t: 'refused', label: labelOf(el).replace(/\s+/g, ' ').trim() })
+          replaying = true
+          try { within(o.opId, true, () => repeat(o, el)) } finally { replaying = false }
+        } catch { /* a page that is just going away */ }
+      }
+      seeking = false
+    }
+
+    /** What someone who comes now would find lying over the page. */
+    const covers = (): Cover[] => {
+      const hits = new Map<Element, { all: number; middle: number; center: number }>()
+      /** Something to look at that a layer hides here. A column that is pinned beside the page hides nothing. */
+      const hidesSome = (layer: Element, x: number, y: number): boolean => document.elementsFromPoint(x, y).some(n => !layer.contains(n) && !n.contains(layer)
+        && (n.matches('img,picture,canvas,video,svg,button,input,a') || [...n.childNodes].some(c => c.nodeType === Node.TEXT_NODE && c.nodeValue!.trim())))
+      const STEPS = 12
+      for (let i = 0; i < STEPS * STEPS; i++) {
+        const [x, y] = [(i % STEPS + 0.5) / STEPS, (Math.floor(i / STEPS) + 0.5) / STEPS]
+        let el = document.elementFromPoint(x * innerWidth, y * innerHeight)
+        for (let inner = el?.shadowRoot?.elementFromPoint(x * innerWidth, y * innerHeight); inner && inner !== el; inner = el!.shadowRoot?.elementFromPoint(x * innerWidth, y * innerHeight)) el = inner
+        const layer = el && layerOf(el, /^fixed$/)
+        if (!layer) continue
+        const hit = hits.get(layer) ?? { all: 0, middle: 0, center: 0 }
+        hit.all++
+        if (Math.abs(x - 0.5) < 0.3 && Math.abs(y - 0.5) < 0.3 && hidesSome(layer, x * innerWidth, y * innerHeight)) hit.middle++
+        if (Math.abs(x - 0.5) < 1 / STEPS && Math.abs(y - 0.5) < 1 / STEPS) hit.center++
+        hits.set(layer, hit)
+      }
+      const all = STEPS * STEPS
+      const found: Cover[] = []
+      const whole = Math.max(1, wordsOf(document.body).length)
+      for (const [el, { all: n, middle, center }] of hits) {
+        const text = wordsOf(el).replace(/\s+/g, ' ').trim()
+        const cookies = aboutCookies(text) && text.length < 3000
+        const dialog = el.matches('[role="dialog"],[role="alertdialog"],dialog,[aria-modal="true"]')
+        // Some sites put their whole page into something fixed.
+        const isPage = !dialog && (el.querySelector('main,article,[role="main"]') !== null || text.length > 0.7 * whole)
+        if (cookies ? n >= 2 : dialog ? n >= all * 0.05 : !isPage && (middle >= all * 0.05 || center === 4)) found.push({ text: text.slice(0, 80), cookies })
+      }
+      // The shade behind a pop-up says nothing of its own.
+      const named = found.filter(c => c.text)
+      return (named.length ? named : found).filter((c, i, list) => list.findIndex(o => o.text === c.text) === i).slice(0, 4)
+    }
+
     const perform = async (o: PageOp): Promise<void> => {
       if (!catchingUp) actedAt = performance.now()
       latest = Math.max(latest, o.seq ?? 0)
@@ -2498,7 +2575,10 @@ type Bag = Record<PropertyKey, any>
       if (data.t === 'reply') {
         pending.get(data.id)?.(data)
         pending.delete(data.id)
-      } else if (data.t === 'may') may = data as never
+      } else if (data.t === 'may') {
+        may = data as never
+        if (may.refuse) seekBoxes()
+      }
       else if (data.t === 'op') queue(() => perform(data.op))
       else if (data.t === 'seq') queue(() => placed(data.opId, data.seq))
       else if (data.t === 'place') post({ t: 'place', place: place() })
@@ -2516,6 +2596,7 @@ type Bag = Record<PropertyKey, any>
       else if (data.t === 'where') tellView()
       else if (data.t === 'hides') setHides(data.selectors as string[])
       else if (data.t === 'pick') pick(Boolean(data.on))
+      else if (data.t === 'covers') post({ t: 'covers', covers: covers() })
       else if (data.t === 'nudge') queue(() => {
         const el = locate(data.op)
         if (el) turn(data.op, el, 0, Number(data.down))

@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
 import type { ApprovalDecision, Hide, PageHead } from '../types.js'
 import { encodeFrame, type Frame, type Head } from '../shared/wire.js'
+import { Kept, isSelector } from './kept.js'
 import { RewriteService } from '../rewriter/rewrite-service.js'
 import { digest, questionOf } from '../shared/requests.js'
 import { Fetcher, type FetcherOptions, type SiteResponse } from './fetcher.js'
@@ -61,7 +62,6 @@ interface OpenPage {
   over: boolean
   /** Embedded documents opened just now. */
   frames: Map<string, { atMs: number; made: ReturnType<Site['document']> }>
-  /** Leftover overlays the hoster hid for everyone. */
   /** Taken off here. What has a name of its own stays off on the whole site. */
   hides: Hide[]
 }
@@ -70,6 +70,8 @@ export interface CompanionOptions extends FetcherOptions {
   url: string
   /** Pretty-print shared scripts with SourceMedic. Off is the fast rewrite-only path. */
   readable?: boolean
+  /** File that keeps what was taken off each site, and how cookie boxes are answered, for the next time. */
+  keepIn?: string
 }
 
 const str = (v: unknown, max = 8192): string => (typeof v === 'string' ? v.slice(0, max) : '')
@@ -85,8 +87,7 @@ export class Companion extends EventEmitter {
   private preparing = true
   /** The next page to open is for everyone. */
   private showing = false
-  /** What the hoster took off the pages of a site, for as long as this runs. */
-  private readonly hidden = new Map<string, Hide[]>()
+  private readonly kept: Kept
   /** The pages of members who browse by themselves for now. */
   private readonly alone = new Map<string, OpenPage>()
   /** Which blobs each member's tab already has. */
@@ -94,6 +95,7 @@ export class Companion extends EventEmitter {
 
   constructor(private readonly options: CompanionOptions) {
     super()
+    this.kept = new Kept(options.keepIn ?? null)
     this.fetcher = new Fetcher(options)
     this.rewriter = new RewriteService(4, Boolean(options.readable))
     this.site = new Site(this.fetcher, this.rewriter, Boolean(options.readable))
@@ -181,25 +183,32 @@ export class Companion extends EventEmitter {
   }
 
   private tellHides(peer: string): void {
-    if (this.page) this.send(peer, { t: 'hides', page: this.page.head.id, hides: [...(this.hidden.get(new URL(this.page.head.url).origin) ?? []), ...this.page.hides] })
+    if (this.page) this.send(peer, { t: 'hides', page: this.page.head.id, hides: [...this.kept.hides(new URL(this.page.head.url).origin), ...this.page.hides] })
   }
 
   /** Takes something off the page for everyone, or puts it back. */
   private hide(selector: string, label: string, by: string, off: boolean): void {
     const { page } = this
-    if (!page || !selector || /[{}<]/.test(selector)) return
+    if (!page || !isSelector(selector)) return
     const { origin } = new URL(page.head.url)
-    const site = this.hidden.get(origin) ?? []
-    this.hidden.set(origin, site.filter(h => h.selector !== selector))
     page.hides = page.hides.filter(h => h.selector !== selector)
-    if (off) {
+    this.keep(() => {
+      if (!off) this.kept.putBack(origin, selector)
       // A mere position would hit something else on the site's next page.
-      const list = /nth-of-type/.test(selector) ? page.hides : this.hidden.get(origin)!
-      if (list.length >= 20) return
-      list.push({ selector, label, by })
-    }
+      else if (!/nth-of-type/.test(selector)) this.kept.take(origin, { selector, label, by })
+      else if (page.hides.length < 20) page.hides.push({ selector, label, by })
+    })
     for (const peer of this.members.keys()) if (!peer || !this.preparing) this.tellHides(peer)
   }
+
+  /** It holds for now, also where it cannot be written down. */
+  private keep(change: () => void): void {
+    try { change() } catch (err) {
+      this.send('', { t: 'notice', message: `This holds only until you stop sharing. It could not be saved: ${err instanceof Error ? err.message : String(err)}` })
+    }
+  }
+
+  private tellRefuse(): void { this.send('', { t: 'refuse', on: this.kept.refuseCookies }) }
 
   private fresh(made: Awaited<ReturnType<Site['document']>>, by: string): OpenPage {
     const head: PageHead = { ...made.head, id: randomBytes(9).toString('base64url'), by, seed: randomInt(1, 2 ** 31), now: Date.now() }
@@ -294,7 +303,10 @@ export class Companion extends EventEmitter {
       switch (head.t) {
         case 'hello':
           this.leave(peer)
-          if (!peer) this.tellPersonal()
+          if (!peer) {
+            this.tellPersonal()
+            this.tellRefuse()
+          }
           this.members.set(peer, new Set(Array.isArray(head.has) ? head.has.slice(0, 20_000).map(h => str(h, 64)) : []))
           // At once, so that nobody asks again while a large page is on its way.
           this.send(peer, { t: 'welcome' })
@@ -331,6 +343,10 @@ export class Companion extends EventEmitter {
         case 'prepare': return peer ? undefined : await this.prepare(Boolean(head.on), str(head.url), str(head.author))
         case 'decide': return peer ? undefined : this.fetcher.decide(str(head.id), head.decision as ApprovalDecision)
         case 'hide': return peer && this.preparing ? undefined : this.hide(str(head.selector, 400).trim(), str(head.label, 80), str(head.author), Boolean(head.off))
+        case 'refuse':
+          if (peer) return
+          this.keep(() => this.kept.setRefuse(Boolean(head.on)))
+          return this.tellRefuse()
         case 'asset': return await this.asset(peer, head)
         case 'fetch': return await this.answer(peer, head, body)
         case 'document': {

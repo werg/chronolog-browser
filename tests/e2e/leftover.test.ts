@@ -15,6 +15,7 @@ test('the hoster can hide a leftover overlay for every copy', { timeout: 60_000 
   const [ada, bob] = await Promise.all([room.open('Ada'), room.open('Bob')])
   await room.linked(ada, bob)
   await room.pair(ada)
+  await ada.getByRole('button', { name: 'Show the page to everyone as it is' }).click()
 
   for (const page of [ada, bob]) {
     await until(async () => (await frameOf(page).locator('#story').innerText()) === 'The page itself stays readable.', 'story')

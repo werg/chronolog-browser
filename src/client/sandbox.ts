@@ -2,7 +2,7 @@
 // The frame a shared page lives in, seen from outside: it holds the downloads, answers the
 // runtime's questions through `link`, and feeds it other people's actions in the log's order.
 import RUNTIME from 'cb:runtime'
-import type { Hide, PageHead, PageOp, Pointer, View, Sum } from '../types.js'
+import type { Cover, Hide, PageHead, PageOp, Pointer, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** No network, no storage, no origin. Everything comes in through one port. */
@@ -36,6 +36,8 @@ export interface SandboxHandlers {
   /** Where the element is that would go, while this person points at one; null once that is over. */
   onPicking?(box: { x: number; y: number; width: number; height: number } | null): void
   onPicked?(hide: { selector: string; label: string }): void
+  /** This copy answered a cookie box by itself, with the button of that name. */
+  onRefused?(label: string): void
   /** What this copy still sees on top of the page, to take off. */
   onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
 }
@@ -228,6 +230,10 @@ export class Sandbox {
         })
       case 'picking': return doc.frame.length ? undefined : this.on.onPicking?.(m.box ?? null)
       case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80) })
+      case 'refused': return this.on.onRefused?.(String(m.label).slice(0, 80))
+      case 'covers':
+        for (const tell of this.asking.splice(0)) tell(m.covers as Cover[])
+        return
       case 'sum':
         for (const tell of this.summed.splice(0)) tell(m.sum as Sum)
         return
@@ -407,6 +413,18 @@ export class Sandbox {
   /** The next click takes what is there off the page. */
   pick(on: boolean): void { this.tell([], { t: 'pick', on }) }
 
+  private asking: Array<(covers: Cover[]) => void> = []
+  /** What lies over the page right now. A page that is too busy to say counts as clear. */
+  coverings(): Promise<Cover[]> {
+    return Promise.race([
+      new Promise<Cover[]>(resolve => {
+        this.asking.push(resolve)
+        this.tell([], { t: 'covers' })
+      }),
+      new Promise<Cover[]>(r => setTimeout(r, 4000, [])),
+    ])
+  }
+
   private summed: Array<(sum: Sum) => void> = []
   sum(): Promise<Sum> {
     return new Promise(resolve => {
@@ -443,11 +461,12 @@ export class Sandbox {
     el.dataset.testid = visible ? 'shared-browser-frame' : 'hidden-frame'
   }
 
-  private may = { act: true, secrets: true }
-  allow(act: boolean, secrets: boolean): void {
-    if (this.may.act === act && this.may.secrets === secrets) return
-    this.may = { act, secrets }
-    for (const doc of this.docs.values()) if (doc.ready) doc.port.postMessage({ t: 'may', act, secrets })
+  private may = { act: true, secrets: true, refuse: false }
+  /** `refuse`: this copy answers cookie boxes by itself, for everyone. */
+  allow(act: boolean, secrets: boolean, refuse = false): void {
+    if (this.may.act === act && this.may.secrets === secrets && this.may.refuse === refuse) return
+    this.may = { act, secrets, refuse }
+    for (const doc of this.docs.values()) if (doc.ready) doc.port.postMessage({ t: 'may', ...this.may })
   }
 
   remove(): void {

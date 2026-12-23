@@ -9,7 +9,7 @@ import { LiveLedger, type Signals } from './ledger.js'
 import { Recorder, type ContentStore } from './recorder.js'
 import { Recording, type History } from './recording.js'
 import { Downloads, Sandbox, unpack, type Here, type Spot } from './sandbox.js'
-import type { Approval, ApprovalDecision, BrowserSummary, Hide, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
+import type { Approval, ApprovalDecision, BrowserSummary, Cover, Hide, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** The part of a Chronolog session the view needs; `LogApplicationSession` and page sessions fit. */
@@ -51,9 +51,10 @@ export interface RoomHandlers {
   onGather(device: string): void
   /** Someone who may only watch asks the hoster for control. */
   onHand(device: string): void
-  /** Leftover overlays on the hoster's copy. */
   /** What was taken off the page, all of it. */
   onHides(hides: Hide[]): void
+  /** A cookie box was answered by itself, with the button of that name. */
+  onRefused(label: string): void
   /** Someone's copy was compared with the hoster's: `same` is null where that is not known any more. */
   onMatch(device: string, same: boolean | null): void
   /** Where the element is that would go, while this person points at one. */
@@ -235,7 +236,7 @@ export class Room {
     const s = this.summary = live && (!logged.host || live.since >= logged.since) ? live : logged
     this.relink()
     await this.catchUp()
-    for (const p of [this.page, this.spare]) p?.sandbox.allow(this.mayAct(), Boolean(this.host))
+    for (const p of [this.page, this.spare]) if (p) this.allow(p.sandbox)
     this.on.onSummary(s)
     if (s.page && this.held.length) for (const op of this.held.splice(0)) this.act(op)
   }
@@ -462,6 +463,13 @@ export class Room {
 
   // ---- Whether the others see what the hoster sees ----
 
+  /** Whether the hoster's copy answers cookie boxes by itself, always with only what is necessary. */
+  refuses = false
+  setRefuse(on: boolean): void { this.host?.send({ t: 'refuse', on }) }
+  private allow(sandbox: Sandbox): void { sandbox.allow(this.mayAct(), Boolean(this.host), Boolean(this.host) && this.refuses) }
+  /** What lies over the page, as someone would see it who comes now. */
+  covers(): Promise<Cover[]> { return this.page?.sandbox.coverings() ?? Promise.resolve([]) }
+
   /** By device: whether its copy shows the same as the hoster's. */
   readonly matches = new Map<string, boolean>()
 
@@ -536,6 +544,11 @@ export class Room {
         this.on.onSpots([])
         return this.on.onMode()
       case 'opening': return this.solo ? undefined : this.on.onOpening(String(head.url))
+      case 'refuse':
+        if (!this.host) return
+        this.refuses = Boolean(head.on)
+        for (const p of [this.page, this.spare]) if (p) this.allow(p.sandbox)
+        return this.on.onMode()
       case 'personal': return this.on.onPersonal(this.personal = head.sites as PersonalSite[])
       case 'now': return this.host ? undefined : this.unlogged.hearNow(head)
       case 'did': return this.answers.get(String(head.id))?.(head.code === null ? null : String(head.code))
@@ -888,9 +901,10 @@ export class Room {
       onStrayed: () => { if (this.following && !this.solo && sandbox === this.page?.sandbox) this.follow(null) },
       onLook: look => { if (this.mayAct() && sandbox === this.shown?.sandbox) this.on.onLook?.(look) },
       onPicking: box => { if (sandbox === this.page?.sandbox) this.on.onPicking(box) },
+      onRefused: label => { if (sandbox === this.page?.sandbox) this.on.onRefused(label) },
       onPicked: ({ selector, label }) => { if (sandbox === this.page?.sandbox && !this.solo) this.hide(selector, label) },
     })
-    sandbox.allow(this.mayAct(), Boolean(this.host))
+    this.allow(sandbox)
     const page: Page = { sandbox, head, html, seq: 0 }
     return page
   }

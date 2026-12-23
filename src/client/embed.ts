@@ -145,12 +145,31 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   /** After showing a page the hoster hears that it arrived. */
   let tellSame = false
   const showButton = button('Show everyone', 'Share this page as it is now, with what you did on it. Pages you had open before it stay yours.', () => {
+    void askThenShow()
+  }, 'share')
+  showButton.classList.add('primary')
+  const refuseButton = button('Refuse cookies', 'Answer cookie boxes by itself, always with only what is necessary. A box without that choice stays for you.', () => room.setRefuse(!room.refuses))
+  async function askThenShow(): Promise<void> {
+    showButton.disabled = true
+    const found = await room.covers()
+    showButton.disabled = false
+    if (destroyed || !room.preparing) return
+    requests.querySelector('[data-id="covered"]')?.remove()
+    if (!found.length) return showNow()
+    const what = found.map(c => (c.text ? `“${c.text.length > 60 ? `${c.text.slice(0, 60)}…` : c.text}”` : 'Something without words')).join(', ')
+    const el = h('div', { class: 'request', role: 'alertdialog', 'aria-label': 'Something still covers the page', 'data-id': 'covered' },
+      h('strong', {}, found.every(c => c.cookies) ? 'A cookie box is still open' : 'Something still covers the page'),
+      h('p', {}, `${what}. Everyone would see it. Close it on the page, or take it off with “Clean up”.`),
+      h('div', { class: 'choices' }, button('Not yet', 'Go back to the page', () => el.remove()), button('Show anyway', 'Show the page to everyone as it is', () => { el.remove(); showNow() })))
+    requests.append(el)
+    el.querySelector('button')!.focus()
+  }
+  function showNow(): void {
     showButton.disabled = true
     tellSame = true
     void room.showEveryone()
     setTimeout(() => { showButton.disabled = false }, 3000)
-  }, 'share')
-  showButton.classList.add('primary')
+  }
   const takeOverButton = button('Share mine instead', 'Share a browser from this computer instead', () => { offering = true; paint() }, 'share')
   const recordingsButton = button('Recordings', 'Recordings of pages that were shared here', () => void showRecordings(), 'recordings')
   const stopButton = button('Stop sharing', 'Stop sharing', () => void room.stopSharing().then(paint), 'stop')
@@ -163,7 +182,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   const pointers = h('div', { class: 'pointers', 'aria-hidden': 'true' }, aim)
   const stage = h('div', { class: 'stage' }, pointers, leftovers, people, requests, notices, card)
   const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), h('div', { class: 'top' }, form, peopleButton, soloButton, recordingsButton, stopButton),
-    h('div', { class: 'strip' }, status, cleanButton, catchUpButton, takeOverButton, handButton, followButton, gatherButton, prepareButton, showButton), stage)
+    h('div', { class: 'strip' }, status, cleanButton, catchUpButton, takeOverButton, handButton, followButton, gatherButton, prepareButton, refuseButton, showButton), stage)
   container.append(root)
 
   form.addEventListener('submit', ev => {
@@ -274,11 +293,20 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     onNotice: notice,
     onPersonal: sites => { personal = sites; paint() },
     onHides: next => {
-      for (const { selector, label, by } of next) if (by !== me && !hides.some(o => o.selector === selector)) notice(`${nick(by)} took ${label ? `“${label.slice(0, 40)}”` : 'something'} off the page.`)
-      for (const { selector, label } of hides) if (!next.some(o => o.selector === selector)) notice(`${label ? `“${label.slice(0, 40)}”` : 'Something'} is back on the page.`)
+      // Once for each: what is off a site stays off on its other pages.
+      const at = new URL(room.page!.head.url).origin
+      const fresh = next.filter(({ selector }) => !toldOff.has(`${at} ${selector}`))
+      for (const { selector, label, by } of fresh) {
+        toldOff.add(`${at} ${selector}`)
+        if (by && by !== me) notice(`${nick(by)} took ${label ? `“${label.slice(0, 40)}”` : 'something'} off the page.`)
+      }
+      const before = fresh.filter(o => !o.by).length
+      if (before && room.isHost) notice(`${before === 1 ? 'One thing stays' : `${before} things stay`} off this site, as last time. “Clean up” puts ${before === 1 ? 'it' : 'them'} back.`)
+      for (const { selector, label } of hides) if (!next.some(o => o.selector === selector) && toldOff.delete(`${at} ${selector}`)) notice(`${label ? `“${label.slice(0, 40)}”` : 'Something'} is back on the page.`)
       hides = next
       paintLook()
     },
+    onRefused: button => notice(`Answered a cookie box with “${button.slice(0, 40)}”.`),
     onMatch: (device, same) => {
       if (same === false) notice(`${nick(device)} sees something else than you. “Bring everyone here” opens the page anew for all.`)
       else if (same && tellSame) notice(`${nick(device)} sees the page as you do.`)
@@ -350,6 +378,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     soloButton.hidden = !room.page || room.preparing
     prepareButton.hidden = !room.isHost || !room.host || !room.page || room.preparing || Boolean(room.solo)
     showButton.hidden = !alone || !room.page
+    refuseButton.hidden = !alone || !room.host
+    refuseButton.setAttribute('aria-pressed', String(room.refuses))
+    if (!alone) requests.querySelector('[data-id="covered"]')?.remove()
     root.classList.toggle('alone', alone)
     soloButton.setAttribute('aria-pressed', String(Boolean(room.solo)))
     root.classList.toggle('solo', Boolean(room.solo))
@@ -391,6 +422,8 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   }
 
   let hides: Hide[] = []
+  /** By site and selector: what this person was told is off. */
+  const toldOff = new Set<string>()
   let cleanShown = ''
   /** Never over the page unasked: what is offered here may cover the very button that closes it. */
   function paintLook(): void {

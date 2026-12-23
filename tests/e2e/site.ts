@@ -123,6 +123,16 @@ ${Array.from({ length: 30 }, (_, i) => `<article id="post${i}" style="height:${2
         return send('text/plain', String(counts[operationName] = (counts[operationName] ?? 0) + 1))
       }
       if (path === '/moody') return send('text/html', page('Moody', Array.from({ length: 12 }, (_, i) => `<p>Room ${i}</p>`).join('')))
+      // Pinned columns belong to the page
+      if (path === '/pinned') return send('text/html', page('Pinned', `<div style="width:560px">${'<p>A post that is worth reading</p>'.repeat(30)}</div><div style="position:fixed;top:0;bottom:0;left:600px;width:300px;background:#eee">Trending <button id="more">More</button></div>`))
+      // Cookie boxes: one that comes late and can be refused, on the first page and the next, and one that only takes a yes
+      if (path === '/jar' || path === '/jar2' || path === '/yes') return send('text/html', page('Jar', `<h1>Rooms</h1><button>Reject all</button><p id="saved"></p><a id="next" href="/jar2">Next</a><input id="note">
+<script>const saved = document.getElementById('saved'); let refused = 0
+setTimeout(() => { const d = document.createElement('div'); d.id = 'jar'; d.style = 'position:fixed;left:0;right:0;bottom:0;height:120px;background:#fff'
+d.innerHTML = 'We and our 900 partners use cookies. <button aria-expanded="false">Necessary cookies</button> <button id="all">Accept all</button>' + (location.pathname === '/yes' ? '' : ' <button id="few">Only necessary</button>')
+document.body.append(d); document.getElementById('all').onclick = () => { d.remove(); saved.textContent = 'everything' }
+const few = document.getElementById('few'); if (few) few.onclick = async () => { d.remove(); saved.textContent = 'necessary ' + ++refused + ' ' + await (await fetch('/save-choice', { method: 'POST', body: 'few' })).text() } }, 600)</script>`))
+      if (path === '/save-choice') return send('text/plain', 'kept')
       // A pop-up that takes its time, longer than a copy waits for what is not there
       if (path === '/dawdle') return send('text/html', page('Dawdle', `<h1>Rooms</h1><p id="closed">0</p><script>setTimeout(() => { const d = document.createElement('div'); d.id = 'late-offer'; d.style = 'position:fixed;inset:80px;background:#fff'
 d.innerHTML = 'Sign in, save money <button id="dismiss">Close</button>'; document.body.append(d); d.lastChild.onclick = () => { d.remove(); document.getElementById('closed').textContent++ } }, 11000)</script>`))

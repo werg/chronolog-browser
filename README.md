@@ -34,6 +34,8 @@ Then open the shared browser in your call or Desktop, on the same computer, and 
 
 Sharing starts with the page for you alone; the others read that you are getting it ready. Answer the cookie box, close the pop-ups, sign in, go where you want to begin. Then press **Show everyone**.
 
+- **Refuse cookies** answers cookie boxes for you, always with only what is necessary, on every page while you share. It never agrees to more: a box that offers no such choice stays for you. It is off until you switch it on, and then stays on for the next time.
+- **If something still covers the page** when you press **Show everyone**, you are told what, and can go back or show it anyway.
 - **The others get that very page**, not a new one: their copies repeat what you did on it, so what you closed is closed and what you filled in is filled in. This goes into the recording too.
 - **What came before stays yours:** pages you opened on the way are neither shared nor recorded.
 - **If you typed a password on the page**, nobody could repeat that. It then opens anew for everyone, signed in, and what you typed there is dropped.
@@ -47,7 +49,7 @@ Sharing starts with the page for you alone; the others read that you are getting
 - **Following.** Whoever comes scrolls along with the person sharing. Scroll by yourself and you are free; **Follow** takes you back, to anyone you like. It goes by what is on the page, so it works between windows of different sizes.
 - **Bring everyone here** scrolls everyone to what you have in view. If copies went apart, as maps can, the page opens again for everyone at the address yours has now.
 - **Maps.** Dragging and zooming with the wheel move the map for everyone. Scrolling a page with the wheel stays your own.
-- **Clean up.** Anyone who may click can point at something that annoys, and it is gone for everyone; the same list puts it back. What has a name of its own on the page stays off on the whole site while you share.
+- **Clean up.** Anyone who may click can point at something that annoys, and it is gone for everyone; the same list puts it back. What has a name of its own on the page stays off on the whole site, also the next time you share it: whoever shares is told so, and can put it back.
 - **The address bar** also takes words to search for.
 - **People** shows who is here. Who may only watch can still point, and can **Ask for control**.
 
@@ -104,6 +106,7 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 - **Cookies stay with the companion.** Scripts see only cookies the site itself lets them read. Values of HttpOnly cookies are removed from answers.
 - **Private addresses are blocked**, also after redirects and DNS changes, unless you pass `--allow-private-net`.
 - **The companion listens on `127.0.0.1`** and needs the code. Ten wrong codes lock it, and the first page that pairs fixes which website may connect.
+- **Kept on the sharer's computer:** what was taken off each site, by anyone taking part, with its first words, and whether to refuse cookies. That is in `~/.chronolog-browser/kept.json`; delete the file to forget it all.
 - **Members see what the page contains.** Do not open anything you would not show them.
 - **The log is permanent.** A recording holds addresses, clicks, typed text and everything the page showed. In a public room anyone can read it. Choose **Do not record** where that is not wanted.
 - **Kept out of recordings:** passwords and card fields, cookies of sites you are signed in to, and what a site answers to a submission once a password was typed on the page. What such a page shows afterwards is recorded.
@@ -114,7 +117,7 @@ They may. A feed can load other posts for you than for me. If someone uses somet
 - **Not shared:** video position, zooming with two fingers on a touch screen, native drag and drop, and file uploads. Pointers do not show inside embedded pages.
 - **Maps** zoom by each copy's own clock. A copy that ends up a step off corrects itself, if the map writes its zoom into the address. Otherwise **Bring everyone here** puts it right.
 - **Real sites** differ, and change without notice. Tried with two people and no sign-in in December 2026: Google Maps, Airbnb (search and a listing), Booking.com (search results) and a Bluesky profile looked the same on both screens. They took 20 to 50 seconds to open for the person sharing, on a busy computer, and 5 to 18 more for the other. On Google Maps, small things around the map can differ, such as the traffic box. **OpenStreetMap does not work:** its servers refuse the map pictures, because the companion gives itself out as an ordinary browser.
-- **Answering a cookie box** may be a submission to the site. When someone else than the person sharing answers it, that waits to be allowed, and until then the box can come back. Better answer it while getting the page ready.
+- **Answering a cookie box** may be a submission to the site. When someone else than the person sharing answers it, that waits to be allowed, and until then the box can come back. Better answer it while getting the page ready, or switch on **Refuse cookies**, which knows the usual buttons in English, German, French, Spanish, Portuguese, Italian and Dutch.
 - **Sites that check their visitors** run that check in the shared page, as in any browser. Some turn the page away, and then it cannot be shared.
 - **Following** goes by where things are on the page. Where a feed shows you other posts than me, it leads to the same spot, not the same post.
 - **Storage starts from the hoster's.** Copies open with the hoster's `localStorage` and `sessionStorage`. Later writes from the hoster's copy are kept for the next open. IndexedDB does not survive a reload.

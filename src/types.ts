@@ -67,6 +67,9 @@ export interface View {
 /** Something taken off the page for everyone. */
 export interface Hide { selector: string; /** What it said, for people. */ label: string; /** Device that did it. */ by: string }
 
+/** Something that lies over the page. `text` is empty where it says nothing. */
+export interface Cover { text: string; cookies: boolean }
+
 /** What a copy shows, to tell whether two show the same: its lines of text, shortened, and what lies over them. */
 export interface Sum { lines: string[]; over: string[] }
 
