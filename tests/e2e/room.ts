@@ -29,7 +29,7 @@ const host = connectLogService(location.origin + '/log')
 const known = sessionStorage.identity
 const identity = known ? decodeLogWire(known) : createLogIdentity()
 sessionStorage.identity = encodeLogWire(identity)
-const app = await LogApplicationSession.open({ genesis: await host.genesisOf(LOG_ID), identity, host, store: new MemoryBytesStore(), peers: {} })
+const app = await LogApplicationSession.open({ genesis: decodeLogWire(GENESIS_WIRE), identity, host, store: new MemoryBytesStore(), peers: {} })
 if (!known) await app.join({ inviteToken: await (await fetch('/invite')).text() })
 while (!app.isMember() || app.status.missingKeys.length) { await app.sync(); await new Promise(r => setTimeout(r, 50)) }
 // What a page's \`attachment.rtc\` is.
@@ -131,7 +131,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
   await app.sync()
 
   const bundle = await build({
-    stdin: { contents: APP, resolveDir: ROOT, loader: 'js' }, define: { LOG_ID: JSON.stringify(genesis.logId) }, absWorkingDir: ROOT, bundle: true, format: 'esm',
+    stdin: { contents: APP, resolveDir: ROOT, loader: 'js' }, define: { GENESIS_WIRE: JSON.stringify(encodeLogWire(genesis)) }, absWorkingDir: ROOT, bundle: true, format: 'esm',
     platform: 'browser', target: 'es2022', splitting: true, outdir: '/out', write: false, external: ['module', 'node:*'], chunkNames: 'chunks/[name]-[hash]', logLevel: 'error',
   })
   const files = new Map(bundle.outputFiles.map(f => [f.path.replace(/^\/out/, ''), f.contents]))
