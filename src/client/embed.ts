@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// `chronolog-browser/viewer`: a shared browser as a view inside another app's room (a call, a
+// `@chronolog/browser/viewer`: a shared browser as a view inside another app's room (a call, a
 // Desktop window), over that room's own session and direct links.
 //
 //   const view = mountSharedBrowser(element, { session, links: attachment.rtc })
@@ -24,7 +24,7 @@ export interface SharedBrowserOptions {
   session: PageSession
   /** The room's direct links: `attachment.rtc` of a page. Without them only the hoster sees the page. */
   links: PeerLinks | null
-  /** Topic the application binds the reducer to (`chronolog-browser/domain`). */
+  /** Topic the application binds the reducer to (`@chronolog/browser/domain`). */
   topic?: string
   /** This person's name. */
   label?: string

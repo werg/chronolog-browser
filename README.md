@@ -4,7 +4,15 @@ Use one website together: look for a place to stay, find it on the map, go throu
 
 It is a view inside another app, such as a call or a Chronolog OS Desktop, plus a small companion program on the computer of whoever shares. The program loads the site in a real browser there: Chrome, Chromium, Firefox or Safari's engine.
 
-> Version 0.1 is not published to npm and has had no outside security review. Read [the limits](#limits) before you share an account that matters.
+> Version 0.1 has had no outside security review. Read [the limits](#limits) before you share an account that matters.
+
+Install the package in the app that shows the shared page:
+
+```sh
+npm install @chronolog/browser
+```
+
+The view and the room topic are `@chronolog/browser/viewer` and `@chronolog/browser/domain`. A canary snapshot is `npm install @chronolog/browser@canary` (`0.1.0-canary.<shortsha>`). [Put it in your app](docs/EMBEDDING.md) shows the binding.
 
 ## Share a site
 

@@ -2,7 +2,7 @@
 // and bundles the self-contained companion module into dist/companion/companion.mjs (for `tendril share`).
 import { spawn } from 'node:child_process'
 import { build } from 'esbuild'
-import { rm } from 'node:fs/promises'
+import { copyFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
@@ -83,3 +83,4 @@ await Promise.all([
     logLevel: 'warning',
   }),
 ])
+await copyFile(join(root, 'src/client/viewer.d.ts'), join(root, 'dist/client/viewer.d.ts'))

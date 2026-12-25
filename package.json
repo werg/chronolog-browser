@@ -1,12 +1,37 @@
 {
-  "name": "chronolog-browser",
+  "name": "@chronolog/browser",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "license": "MIT",
   "description": "A live web page shared in a Chronolog room: everyone runs the page, clicks and typing travel over the room's log and direct links",
+  "keywords": [
+    "chronolog",
+    "tendriller",
+    "browser",
+    "collaboration",
+    "sharing"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/werg/chronolog-browser.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist/src",
+    "dist/client",
+    "dist/companion",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.browser.json",
     "test": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js dist/tests/e2e/*.test.js",
     "test:unit": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js",
@@ -14,27 +39,30 @@
     "bench": "npm run build && node scripts/bench.mjs"
   },
   "dependencies": {
-    "@vitamin-browser/js-ast": "file:../sourcemedic/js-ast",
+    "@vitamin-browser/js-ast": "0.1.0-alpha.1",
     "acorn": "^8.15.0",
     "playwright": "1.65.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {
-    "@chronolog/crypto": "file:vendor/chronolog/chronolog-crypto-0.2.7.tgz",
-    "@chronolog/datalog": "file:vendor/chronolog/chronolog-datalog-0.2.7.tgz",
-    "@chronolog/derivations": "file:vendor/chronolog/chronolog-derivations-0.2.7.tgz",
-    "@chronolog/kernel": "file:vendor/chronolog/chronolog-kernel-0.2.7.tgz",
-    "@chronolog/materializer": "file:vendor/chronolog/chronolog-materializer-0.2.7.tgz",
-    "@chronolog/peer-session": "file:vendor/chronolog/chronolog-peer-session-0.2.7.tgz",
-    "@chronolog/protocol": "file:vendor/chronolog/chronolog-protocol-0.2.7.tgz",
-    "@chronolog/records": "file:vendor/chronolog/chronolog-records-0.2.7.tgz",
+    "@chronolog/crypto": "0.2.7",
+    "@chronolog/datalog": "0.2.7",
+    "@chronolog/derivations": "0.2.7",
+    "@chronolog/kernel": "0.2.7",
+    "@chronolog/materializer": "0.2.7",
+    "@chronolog/peer-session": "0.2.7",
+    "@chronolog/protocol": "0.2.7",
+    "@chronolog/records": "0.2.7",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
     "typescript": "^7.1.2"
   },
   "exports": {
-    "./viewer": "./dist/client/viewer.js",
+    "./viewer": {
+      "types": "./dist/client/viewer.d.ts",
+      "import": "./dist/client/viewer.js"
+    },
     "./domain": {
       "types": "./dist/src/domain.d.ts",
       "import": "./dist/src/domain.js"
@@ -43,6 +71,11 @@
       "types": "./dist/src/companion/share.d.ts",
       "import": "./dist/src/companion/share.js"
     },
-    "./companion-bundle": "./dist/companion/companion.mjs"
+    "./companion-bundle": {
+      "types": "./dist/src/companion/share.d.ts",
+      "import": "./dist/companion/companion.mjs",
+      "default": "./dist/companion/companion.mjs"
+    },
+    "./package.json": "./package.json"
   }
 }

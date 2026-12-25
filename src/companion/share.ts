@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// `chronolog-browser/companion`: share a site from this computer in a room open in a tab on it.
+// `@chronolog/browser/companion`: share a site from this computer in a room open in a tab on it.
 import { EventEmitter } from 'node:events'
 import type { Frame } from '../shared/wire.js'
 import { SiteBrowser, type BrowserName, type SiteBrowserOptions } from './browser.js'

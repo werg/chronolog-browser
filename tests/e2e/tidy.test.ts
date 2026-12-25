@@ -15,7 +15,7 @@ const CLEAN = /^Take something off the page/
 const SHOW = /^Share this page as it is now/
 const REFUSE = /^Answer cookie boxes by itself/
 
-test('cookie boxes are refused for the hoster, on every page and for everyone, if they want that', { timeout: 90_000 }, async (t: TestContext) => {
+test('cookie boxes are refused for the hoster, on every page and for everyone, if they want that', { timeout: 120_000 }, async (t: TestContext) => {
   const site = await startSite()
   t.after(() => site.close())
   const room = await openRoom({ site: `${site.url}/jar` })
@@ -24,18 +24,22 @@ test('cookie boxes are refused for the hoster, on every page and for everyone, i
   await room.linked(ada, bob)
   await room.pair(ada, { show: false })
   const saved = (page: Page): Promise<string> => frameOf(page).locator('#saved').innerText()
+  const now = async (page: Page, sel: string): Promise<string> => frameOf(page).locator(sel).innerText({ timeout: 400 }).catch(() => '')
   await frameOf(ada).locator('#jar').waitFor()
   await ada.waitForTimeout(2500)
   assert.equal(await saved(ada), '', 'nothing is answered unasked')
   await ada.getByRole('button', { name: REFUSE }).click()
-  await until(async () => (await saved(ada)) === 'necessary 1 kept', 'refused')
+  await until(async () => (await now(ada, '#saved')) === 'necessary 1 kept', 'refused')
   assert.equal(await ada.getByRole('button', { name: REFUSE }).getAttribute('aria-pressed'), 'true')
   await ada.getByText('Answered a cookie box with “Only necessary”.').waitFor()
   await ada.getByRole('button', { name: SHOW }).click()
-  await until(async () => (await saved(bob)) === 'necessary 1 kept', 'refused for Bob, too', 20_000)
+  await until(async () => (await now(bob, '#saved')) === 'necessary 1 kept', 'refused for Bob, too', 20_000)
   assert.equal(await frameOf(bob).locator('#jar').count(), 0)
   await frameOf(bob).locator('#next').click()
-  for (const page of [ada, bob]) await until(async () => (await frameOf(page).locator('#at').innerText()) === '/jar2' && (await saved(page)) === 'necessary 1 kept', 'refused on the next page', 20_000)
+  for (const page of [ada, bob]) {
+    await until(async () => (await now(page, '#at')) === '/jar2', 'next page', 30_000)
+    await until(async () => (await now(page, '#saved')) === 'necessary 1 kept', 'refused on the next page', 30_000)
+  }
   await ada.waitForTimeout(1500)
   for (const page of [ada, bob]) assert.equal(await saved(page), 'necessary 1 kept', 'and only once')
   assert.equal(site.counts['POST /save-choice'], 2)

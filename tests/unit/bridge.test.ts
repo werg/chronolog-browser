@@ -13,7 +13,7 @@ test('bridge /status lets the viewer detect a running companion without exposing
   assert.equal(ok.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3000')
   const body = await ok.text()
   assert.doesNotMatch(body, /12345678/, 'must never expose the pairing code')
-  assert.deepEqual(JSON.parse(body), { ok: true, running: true, paired: false, browser: 'Chromium', url: 'https://example.com' })
+  assert.deepEqual(JSON.parse(body), { ok: true, running: true, paired: false, extHostSessions: 0, browser: 'Chromium', url: 'https://example.com' })
 
   const badOrigin = await fetch(`http://127.0.0.1:${bridge.port}/status`, { headers: { origin: 'http://evil.example' } })
   assert.equal(badOrigin.status, 404)

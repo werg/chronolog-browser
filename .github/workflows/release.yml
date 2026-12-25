@@ -1,0 +1,175 @@
+name: Release and publish
+
+on:
+  push:
+    branches: [main, 'canary/*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Build and publish @chronolog/browser to npm via OIDC (set false for dry-run)'
+        type: boolean
+        default: true
+      canary:
+        description: 'Publish prerelease canary (<version>-canary.<shortsha>) under npm --tag canary'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  release-plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+      - id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version package.json)
+          status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@chronolog%2fbrowser/$version")
+          if [[ "$status" == 404 ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    needs: release-plan
+    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/canary/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Require exact npm @chronolog/* pins
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+            const names = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter(name => name.startsWith("@chronolog/"));
+            if (names.length === 0) throw new Error("no @chronolog/* pins");
+            for (const name of names) {
+              const spec = pkg.devDependencies?.[name] ?? pkg.dependencies?.[name];
+              if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec)) throw new Error(`${name}: package.json must pin an exact npm version (got ${JSON.stringify(spec)})`);
+              const entry = lock.packages?.[`node_modules/${name}`];
+              if (!entry) throw new Error(`${name}: missing from package-lock.json`);
+              if (entry.version !== spec) throw new Error(`${name}: package-lock.json has ${entry.version}, expected ${spec}`);
+              if (!/^https:\/\/registry\.npmjs\.org\//.test(entry.resolved ?? "")) throw new Error(`${name}: package-lock.json resolved ${entry.resolved}, expected https://registry.npmjs.org/...`);
+              if (!/^sha512-/.test(entry.integrity ?? "")) throw new Error(`${name}: missing sha512 integrity in package-lock.json`);
+            }
+          '
+      - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm pack --dry-run
+
+  publish-npm:
+    needs: [release-plan, verify]
+    if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.canary)) && github.repository == 'werg/chronolog-browser' && github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - run: npm ci
+      - name: Pack and publish @chronolog/browser via GitHub OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
+          npm run build
+          npm pack --ignore-scripts
+          archives=(chronolog-browser-*.tgz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          name=$(tar -xOzf "$archive" package/package.json | jq -er .name)
+          version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
+          test "$name" = '@chronolog/browser'
+          integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          url="https://registry.npmjs.org/@chronolog%2fbrowser/${version}"
+          status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
+          case "$status" in
+            200)
+              [[ "$(jq -er '.dist.integrity' existing.json)" == "$integrity" ]] || exit 1
+              echo "Already published and verified: ${name}@${version}"
+              ;;
+            404)
+              flags=()
+              if [[ "$version" == *-canary.* || "$version" == *-g* ]]; then flags+=(--tag canary); elif [[ "$version" == *-* ]]; then flags+=(--tag next); fi
+              echo "Publishing ${name}@${version}"
+              if ! npm publish "./$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org; then
+                echo "::error::Failed to publish ${name}@${version} via OIDC. If this package is brand-new on npm, publish it once from a logged-in npm account and attach Trusted Publisher (werg/chronolog-browser -> release.yml) on npmjs.com."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unexpected registry status $status"
+              exit 1
+              ;;
+          esac
+
+  publish-canary:
+    needs: verify
+    if: (startsWith(github.ref, 'refs/heads/canary/') || (github.event_name == 'workflow_dispatch' && inputs.canary)) && github.repository == 'werg/chronolog-browser'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - run: npm ci
+      - name: Stamp canary version, pack, and publish via OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
+          short_sha="${GITHUB_SHA:0:8}"
+          base=$(jq -er '.version | split("-")[0]' package.json)
+          canary="${base}-canary.${short_sha}"
+          tmp=$(mktemp)
+          jq --arg v "$canary" '.version = $v' package.json > "$tmp" && mv "$tmp" package.json
+          npm run build
+          npm pack --ignore-scripts
+          archives=(chronolog-browser-*.tgz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          name=$(tar -xOzf "$archive" package/package.json | jq -er .name)
+          version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
+          test "$name" = '@chronolog/browser'
+          test "$version" = "$canary"
+          url="https://registry.npmjs.org/@chronolog%2fbrowser/${canary}"
+          status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "$url")
+          if [[ "$status" == 200 ]]; then
+            echo "Already published: @chronolog/browser@${canary}"
+          else
+            npm publish "./$archive" --access public --tag canary --registry=https://registry.npmjs.org
+            echo "Published @chronolog/browser@${canary} (tag: canary)"
+          fi

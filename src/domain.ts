@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// `chronolog-browser/domain`: what an application spreads into its topic bindings to have a shared
+// `@chronolog/browser/domain`: what an application spreads into its topic bindings to have a shared
 // browser in its rooms.
 import { BROWSER_REDUCER_SOURCE } from './reducer.js'
 

@@ -7,7 +7,7 @@ If your app runs on a Chronolog log and links its members over WebRTC, they can 
 Bind the topic where your app declares its reducers:
 
 ```js
-import { browserImports, browserTopics } from 'chronolog-browser/domain';
+import { browserImports, browserTopics } from '@chronolog/browser/domain';
 
 export const imports = { ...myImports, ...browserImports };
 export const topics = { ...myTopics, ...browserTopics };
@@ -18,7 +18,7 @@ Publish this binding before the view is used. Until then the view says it is not
 Mount the view:
 
 ```js
-import { mountSharedBrowser } from 'chronolog-browser/viewer';
+import { mountSharedBrowser } from '@chronolog/browser/viewer';
 
 const view = mountSharedBrowser(element, {
   session: attachment.session,
@@ -39,11 +39,7 @@ view.destroy();
 | `command` | The command shown to whoever wants to share. If it has `https://example.com` in it, the view asks for the site and puts it there |
 | `search` | Where words typed into the address bar are looked up, with `%s` for the words. DuckDuckGo by default |
 
-The view is one file with no imports. It works in a Shadow DOM and follows `--ds-*` design tokens. An app that cannot install the package can copy it:
-
-```sh
-npm run build && node scripts/vendor-into.mjs ../my-app/vendor
-```
+The view is one file with no imports. It works in a Shadow DOM and follows `--ds-*` design tokens. Install `@chronolog/browser` and import `@chronolog/browser/viewer` and `@chronolog/browser/domain`.
 
 **If your app sets a Content-Security-Policy**, the shared page inherits it and most sites will not run. The policy has to allow `script-src 'unsafe-inline' 'unsafe-eval' blob: data:`, `blob:` and `data:` for styles, images, fonts, media, workers and frames, and `connect-src ws://127.0.0.1:*` for the hoster. If members should be able to load public parts of a page straight from the site, it also needs `connect-src https:`; without it they come from the hoster. The shared page gets a stricter policy of its own on top.
 
@@ -69,7 +65,7 @@ If the hoster reloads, the program keeps the page and the same code reconnects. 
 ## Run the companion from Node
 
 ```js
-import { share } from 'chronolog-browser/companion';
+import { share } from '@chronolog/browser/companion';
 
 const shared = await share({
   url: 'https://example.com',

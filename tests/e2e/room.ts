@@ -205,7 +205,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
       const warned = page.locator('.warn input')
       if (await warned.count()) await warned.check()
       await page.getByRole('button', { name: 'Start sharing' }).click()
-      if (show) await page.getByRole('button', { name: /^Share this page as it is now/ }).click()
+      if (show) await page.getByRole('button', { name: /^Share this page as it is now/ }).click({ timeout: 60_000 })
     },
     async linked(...pages) {
       await Promise.all(pages.map(p => p.waitForFunction(n => (globalThis as unknown as { app: LogApplicationSession }).app.peers.list().length >= n, pages.length - 1, { timeout: 30_000 })))

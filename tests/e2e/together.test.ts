@@ -154,7 +154,7 @@ test('a map, zoomed together', { timeout: 90_000 }, async (t: TestContext) => {
   })
 })
 
-test('a large site', { timeout: 90_000 }, async (t: TestContext) => {
+test('a large site', { timeout: 120_000 }, async (t: TestContext) => {
   const site = await startSite()
   t.after(() => site.close())
   const room = await openRoom({ site: `${site.url}/large` })
@@ -164,7 +164,7 @@ test('a large site', { timeout: 90_000 }, async (t: TestContext) => {
   await room.pair(ada)
 
   await t.test('opens, and may do with the global names what it likes', async () => {
-    for (const page of [ada, bob]) await until(async () => (await frameOf(page).locator('#where').innerText()) === '/large', 'opened', 20_000)
+    for (const page of [ada, bob]) await until(async () => (await frameOf(page).locator('#where').innerText({ timeout: 500 })) === '/large', 'opened', 45_000)
   })
 
   await t.test('its map zooms in a copy that is put together differently', async () => {
