@@ -1,4 +1,10 @@
 // SPDX-License-Identifier: MIT
+import type { BoardCard } from './shared/board.js'
+import type { SharedLens } from './shared/lenses.js'
+import type { CanvasFrame } from './shared/morph.js'
+
+export type { BoardCard, SharedLens, CanvasFrame }
+
 /** Where an action happened: an element, described so that every copy of the page finds the same one. */
 export interface Anchor {
   id?: string
@@ -152,6 +158,10 @@ export interface BrowserSummary {
   pins?: PinnedItem[]
   /** Bookmarked moments in recorded sessions. */
   marks?: MomentMark[]
+  /** Active shared multiplayer Web Lenses applied across every participant's view. */
+  lenses?: SharedLens[]
+  /** Multi-tab Synthesis Canvas cards clipped across sites for live comparison. */
+  board?: BoardCard[]
   /** Not recorded: known only to the tabs taking part. */
   live?: boolean
 }

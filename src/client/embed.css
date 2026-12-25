@@ -48,6 +48,9 @@
 .cb-shared .stage.matched-view { background: var(--ds-surface-2, #f3efe6); }
 .cb-shared .stage.matched-view iframe { transform-origin: top left; box-shadow: 0 0 0 1px var(--ds-line, #e2dfd7); }
 .cb-shared .pins { position: absolute; z-index: 2; top: 6px; right: 8px; box-sizing: border-box; display: grid; gap: 8px; width: min(380px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; padding: 12px; background: var(--ds-surface, #fff); border: 1px solid var(--ds-line-strong, #cfc9bc); border-radius: 12px; box-shadow: 0 6px 20px rgb(0 0 0 / .18); }
+.cb-shared .lenses, .cb-shared .board { position: absolute; z-index: 2; top: 6px; right: 8px; box-sizing: border-box; display: grid; gap: 8px; width: min(460px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; padding: 12px; background: var(--ds-surface, #fff); border: 1px solid var(--ds-line-strong, #cfc9bc); border-radius: 12px; box-shadow: 0 6px 20px rgb(0 0 0 / .18); }
+.cb-shared .board-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.cb-shared .board-card { display: flex; gap: 8px; align-items: flex-start; padding-top: 8px; border-top: 1px solid var(--ds-line, #e2dfd7); }
 .cb-shared .pin-form { display: flex; gap: 6px; }
 .cb-shared .pin-note { flex: 1; min-width: 0; font-size: 13px; }
 .cb-shared .pin-item { display: flex; gap: 8px; align-items: center; padding-top: 6px; border-top: 1px solid var(--ds-line, #e2dfd7); }

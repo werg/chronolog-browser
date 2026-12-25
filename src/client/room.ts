@@ -2,6 +2,7 @@
 // One member's part in a shared browser. The room's log says who hosts, who may act, which page is
 // open and what everyone did on it; the direct link to the hoster's tab brings the page itself.
 import { alike, settled } from '../shared/alike.js'
+import { extractCardFromMetadata } from '../shared/board.js'
 import { apart, zoomOf } from './address.js'
 import { HostLink } from './companion.js'
 import { loadOpen } from './direct.js'
@@ -12,7 +13,7 @@ import { Recorder, type ContentStore } from './recorder.js'
 import { Recording, type History } from './recording.js'
 import { unpack } from './unpack.js'
 import { Downloads, Sandbox, type Here, type Spot } from './sandbox.js'
-import type { Anchor, Approval, ApprovalDecision, BrowserSummary, Cover, Hide, MomentMark, NavState, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
+import type { Anchor, Approval, ApprovalDecision, BoardCard, BrowserSummary, CanvasFrame, Cover, Hide, MomentMark, NavState, PageHead, PageOp, PageRecord, Pointer, SharedLens, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** The part of a Chronolog session the view needs; `LogApplicationSession` and page sessions fit. */
@@ -280,7 +281,12 @@ export class Room {
     const s = this.summary = live && (!logged.host || live.since >= logged.since) ? live : logged
     this.relink()
     await this.catchUp()
-    for (const p of [this.page, this.spare]) if (p) this.allow(p.sandbox)
+    const lenses = s.lenses ?? []
+    for (const p of [this.page, this.spare, this.solo]) {
+      if (!p) continue
+      if (p !== this.solo) this.allow(p.sandbox)
+      p.sandbox.setLenses(lenses)
+    }
     this.on.onSummary(s)
     if (s.page && this.held.length) for (const op of this.held.splice(0)) this.act(op)
   }
@@ -518,7 +524,40 @@ export class Room {
 
   /** Takes something off (or blurs it on) the page on every copy, or puts it back. Whoever may click may do this. */
   hide(selector: string, label: string, off = true, mode: 'hide' | 'blur' = 'hide'): void { if (this.mayAct()) this.send({ t: 'hide', selector, label, off, ...(mode === 'blur' ? { mode } : {}) }) }
-  pick(on: boolean, mode: 'hide' | 'blur' = 'hide'): void { if (this.mayAct()) this.page?.sandbox.pick(on, mode) }
+  pick(on: boolean, mode: 'hide' | 'blur' | 'clip' = 'hide'): void { if (this.mayAct() || mode === 'clip') this.page?.sandbox.pick(on, mode) }
+
+  /** Applies or updates a shared multiplayer Web Lens across everyone's view. */
+  applyLens(lens: SharedLens): Promise<boolean> { return this.write('lens', { action: 'upsert', id: lens.id, lens }) }
+  toggleLens(id: string, enabled: boolean): Promise<boolean> { return this.write('lens', { action: 'toggle', id, enabled }) }
+  removeLens(id: string): Promise<boolean> { return this.write('lens', { action: 'remove', id }) }
+
+  /** Clips a card from any shared tab onto the multi-tab Synthesis Board. */
+  addBoardCard(meta: { url: string; title: string; text: string; image?: string; anchor?: Anchor | null; notes?: string }): Promise<boolean> {
+    const activeTab = this.nav.tabs.find(t => t.active)
+    const extracted = extractCardFromMetadata({
+      url: meta.url,
+      tabId: activeTab?.id ?? '',
+      title: meta.title,
+      text: meta.text,
+      image: meta.image,
+      anchor: meta.anchor ?? null,
+      addedBy: this.session.publicKeyHex,
+      now: Date.now(),
+    })
+    return this.write('board-add', { card: { ...extracted, id: newId(), ...(meta.notes ? { notes: meta.notes } : {}) } })
+  }
+  voteBoardCard(id: string, delta: 1 | -1 = 1): Promise<boolean> { return this.write('board-vote', { id, delta }) }
+  noteBoardCard(id: string, notes: string): Promise<boolean> { return this.write('board-note', { id, notes }) }
+  removeBoardCard(id: string): Promise<boolean> { return this.write('board-remove', { id }) }
+  /** Jumps back to the source tab/URL of a Synthesis Board card and highlights its anchored element. */
+  jumpToBoardCard(card: BoardCard): void {
+    const existingTab = card.tabId ? this.nav.tabs.find(t => t.id === card.tabId) : this.nav.tabs.find(t => t.url === card.url)
+    if (existingTab && !existingTab.active) this.switchTab(existingTab.id)
+    else if (this.address !== card.url) this.open(card.url)
+    if (card.anchor) {
+      setTimeout(() => this.page?.sandbox.highlight(card.anchor ?? null, '#0f5c6e'), 350)
+    }
+  }
 
   /** Pins the current page to the shared shortlist. */
   pinCurrent(note = ''): Promise<boolean> {
@@ -691,17 +730,23 @@ export class Room {
         this.mirror = true
         const pageHead = head.page as PageHead
         const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
+        const frames = Array.isArray(head.canvasFrames) ? head.canvasFrames as CanvasFrame[] : undefined
         if (head.viewport && typeof head.viewport === 'object') {
           const vp = head.viewport as { w?: number; h?: number }
           if (vp.w && vp.h) this.hostViewport = { w: Number(vp.w), h: Number(vp.h) }
         }
-        return this.show(pageHead, html, false, true)
+        this.show(pageHead, html, false, true)
+        if (frames?.length) void this.page?.sandbox.patchMirror(pageHead, html, frames)
+        return
       }
       case 'mirror-patch': {
+        const frames = Array.isArray(head.canvasFrames) ? head.canvasFrames as CanvasFrame[] : undefined
         if (!this.page?.sandbox.mirror) {
           const pageHead = head.page as PageHead
           const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
-          return this.show(pageHead, html, false, true)
+          this.show(pageHead, html, false, true)
+          if (frames?.length) void this.page?.sandbox.patchMirror(pageHead, html, frames)
+          return
         }
         const pageHead = head.page as PageHead
         const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
@@ -712,7 +757,7 @@ export class Room {
           if (vp.w && vp.h) this.hostViewport = { w: Number(vp.w), h: Number(vp.h) }
         }
         this.on.onMoved({ url: pageHead.url, title: String(head.title ?? '') })
-        return this.page.sandbox.patchMirror(pageHead, html)
+        return this.page.sandbox.patchMirror(pageHead, html, frames)
       }
       case 'page':
         this.mirror = false
@@ -1156,6 +1201,13 @@ export class Room {
       onPicking: box => { if (sandbox === this.page?.sandbox) this.on.onPicking(box) },
       onRefused: label => { if (sandbox === this.page?.sandbox) this.on.onRefused(label) },
       onPicked: ({ selector, label, mode }) => { if (sandbox === this.page?.sandbox && !this.solo) this.hide(selector, label, true, mode) },
+      onClipped: card => {
+        if (sandbox === this.page?.sandbox && !this.solo) {
+          void this.addBoardCard(card).then(ok => {
+            if (ok) this.on.onNotice(`Clipped “${card.title.slice(0, 48)}” to the Synthesis Board.`)
+          })
+        }
+      },
       onSelected: sel => { if (sandbox === this.page?.sandbox && !this.solo) this.on.onSelected?.(sel) },
       onFilePicking: on => {
         if (this.isHost && sandbox === this.page?.sandbox) this.tellHere({ pf: on })
@@ -1165,6 +1217,7 @@ export class Room {
       },
     }, false, mirror)
     this.allow(sandbox)
+    if (this.summary?.lenses?.length) sandbox.setLenses(this.summary.lenses)
     if (this.muted) sandbox.setMuted(true)
     if (this.spotlight) sandbox.setSpotlight(true)
     const page: Page = { sandbox, head, html, seq: 0 }

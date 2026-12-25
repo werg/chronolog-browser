@@ -27,6 +27,9 @@ const ICONS = {
   mirror: 'M2 3h12v9H2V3Zm3 11h6',
   fit: 'M2 5V2h3m6 0h3v3m0 6v3h-3m-6 0H2v-3',
   bookmark: 'M4 2.5h8v11L8 10.8 4 13.5v-11Z',
+  lens: 'M2.5 8s2.2-4 5.5-4 5.5 4 5.5 4-2.2 4-5.5 4-5.5-4-5.5-4Zm5.5 2a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
+  board: 'M2.5 3h4.5v4.5H2.5V3Zm6.5 0h4.5v4.5H9V3Zm-6.5 6.5h4.5V14H2.5V9.5Zm6.5 0h4.5V14H9V9.5Z',
+  export: 'M8 2.5v7m0 0-2.8-2.8M8 9.5l2.8-2.8M3 12.5h10',
 }
 export type IconName = keyof typeof ICONS
 

@@ -137,7 +137,8 @@ export class Companion extends EventEmitter {
   private mirrorSession: MirrorSession | null = null
   private mirrorActive = false
   private mirrorPageId: string | null = null
-  private lastMirror: { head: PageHead; html: Blob_; blobs: Blob_[]; title: string; viewport?: { w: number; h: number } } | null = null
+  private extHostSessionId: string | null = null
+  private lastMirror: { head: PageHead; html: Blob_; blobs: Blob_[]; title: string; viewport?: { w: number; h: number }; canvasFrames?: MirrorSnapshot['canvasFrames'] } | null = null
   /** The pages of members who browse by themselves for now. */
   private readonly alone = new Map<string, OpenPage>()
   private readonly aloneHistory = new Map<string, { list: string[]; index: number }>()
@@ -321,7 +322,7 @@ export class Companion extends EventEmitter {
     const head: PageHead = { ...built.head, id, by: this.fetcher.hoster, seed: 1, now: Date.now() }
     const html = pack(built.html, 'text/html')
     const isPatch = Boolean(this.lastMirror && this.lastMirror.head.url === snap.url)
-    this.lastMirror = { head, html, blobs: built.blobs, title: snap.title, viewport: snap.viewport }
+    this.lastMirror = { head, html, blobs: built.blobs, title: snap.title, viewport: snap.viewport, canvasFrames: snap.canvasFrames }
     // Ensure a virtual OpenPage exists so asset/image fetches from the mirrored frame resolve cleanly.
     const tab = this.activeTab()
     if (!this.page || this.page.head.id !== id) {
@@ -339,18 +340,26 @@ export class Companion extends EventEmitter {
     for (const peer of this.members.keys()) {
       if (peer && this.preparing) continue
       this.give(peer, built.blobs)
-      this.send(peer, { t: isPatch ? 'mirror-patch' : 'mirror-frame', page: head, gz: html.gz, title: snap.title, viewport: snap.viewport }, html.bytes)
+      this.send(peer, {
+        t: isPatch ? 'mirror-patch' : 'mirror-frame',
+        page: head,
+        gz: html.gz,
+        title: snap.title,
+        viewport: snap.viewport,
+        ...(snap.canvasFrames?.length ? { canvasFrames: snap.canvasFrames } : {}),
+      }, html.bytes)
     }
   }
 
-  /** Receives a tab or live DOM snapshot sent from the browser extension. */
+  /** Receives a tab or live DOM snapshot sent from the browser extension (Playwright-free hosting). */
   async shareFromExtension(payload: SharedTabPayload): Promise<void> {
     this.options.guard.checkUrl(payload.url)
     if (payload.mirror && payload.html) {
       await this.mirrorSession?.close()
       this.mirrorSession = null
+      this.extHostSessionId = payload.sessionId ?? this.extHostSessionId
       this.mirrorActive = true
-      this.mirrorPageId = randomBytes(9).toString('base64url')
+      if (!this.mirrorPageId) this.mirrorPageId = randomBytes(9).toString('base64url')
       this.broadcast({ t: 'mirror-state', on: true })
       await this.pushMirror({
         url: payload.url,
@@ -358,6 +367,7 @@ export class Companion extends EventEmitter {
         html: payload.html,
         viewport: payload.viewport ?? { w: 1280, h: 800 },
         hash: randomBytes(8).toString('base64url'),
+        canvasFrames: payload.canvasFrames,
       })
       this.emit('opened', payload.url)
       return
@@ -696,12 +706,19 @@ export class Companion extends EventEmitter {
           if (peer) return
           return await this.setMirror(Boolean(head.on), str(head.url) || undefined)
         case 'mirror-input':
-          if ((peer && this.preparing) || !this.mirrorActive || !this.mirrorSession) return
-          return await this.mirrorSession.dispatch(head.input as MirrorInput)
+          if ((peer && this.preparing) || !this.mirrorActive) return
+          if (this.mirrorSession) return await this.mirrorSession.dispatch(head.input as MirrorInput)
+          if (this.extHostSessionId) {
+            this.emit('ext-host-input', { sessionId: this.extHostSessionId, input: head.input as MirrorInput })
+          }
+          return
         case 'travel':
           if (peer && this.preparing && !head.alone) return
-          if (this.mirrorActive && this.mirrorSession && !head.alone) {
-            return await this.mirrorSession.dispatch({ kind: (Number(head.by) || -1) < 0 ? 'back' : 'forward' })
+          if (this.mirrorActive && !head.alone) {
+            const kind = (Number(head.by) || -1) < 0 ? 'back' : 'forward'
+            if (this.mirrorSession) return await this.mirrorSession.dispatch({ kind })
+            if (this.extHostSessionId) this.emit('ext-host-input', { sessionId: this.extHostSessionId, input: { kind } })
+            return
           }
           return await this.travel(peer, str(head.author), Number(head.by) || -1, Boolean(head.alone))
         case 'tab-open': {

@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Chronolog Browser — Share This Tab",
-  "version": "0.1.0",
-  "description": "Share any open tab collaboratively in a Chronolog room — zero terminal required.",
+  "version": "0.2.0",
+  "description": "Host or share any open tab collaboratively in a Chronolog room — zero Playwright or terminal required.",
   "permissions": ["activeTab", "scripting"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_title": "Share this tab in Chronolog",
     "default_popup": "popup.html"

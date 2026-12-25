@@ -3,6 +3,7 @@
 import { h } from './dom.js'
 import { Player } from './recording.js'
 import type { Room } from './room.js'
+import { exportWorkflowFromLog, workflowToSkillMarkdown } from '../shared/workflow-export.js'
 import type { MomentMark, PageOp, PageRecord } from '../types.js'
 
 const quote = (text: string | undefined): string => (text ? ` “${text.length > 40 ? `${text.slice(0, 40)}…` : text}”` : '')
@@ -80,12 +81,30 @@ export function replayView({ room, name, onClose }: { room: Room; name(device: s
         type: 'button', class: 'mark-chip', title: `Jump to step ${m.opSeq} (marked by ${name(m.by)})`,
         onclick: () => { made.play(false); void made.go(Math.min(ops.length, m.opSeq)) },
       }, `★ ${m.label}`))) : null
+    const downloadText = (filename: string, text: string, mime: string): void => {
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([text], { type: mime }))
+      a.download = filename
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+    }
+    const exportSkillBtn = h('button', {
+      type: 'button',
+      title: 'Export this recorded walkthrough as a parameterized Vitamin/Sliverback SKILL.md + workflow JSON',
+      onclick: () => {
+        const hostName = (() => { try { return new URL(record.url).hostname.replace(/[^a-z0-9.-]/gi, '_') } catch { return 'session' } })()
+        const wf = exportWorkflowFromLog({ title: `${record.title || hostName} workflow`, startUrl: record.url, ops })
+        downloadText(`${hostName}.workflow.json`, JSON.stringify(wf, null, 2) + '\n', 'application/json')
+        downloadText(`${hostName}.SKILL.md`, workflowToSkillMarkdown(wf), 'text/markdown')
+        caption.textContent = `Exported ${wf.steps.length} workflow step(s) as ${hostName}.workflow.json & ${hostName}.SKILL.md`
+      },
+    }, 'Export Skill')
     body.replaceChildren(
       ...(chapters ? [chapters] : []),
       ...(markBar ? [markBar] : []),
       screen,
       h('div', { class: 'replay-bar' }, h('button', { type: 'button', onclick: () => void list().catch(failed) }, 'All recordings'),
-        h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, caption),
+        h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, exportSkillBtn, caption),
     )
     const made: Player = player = new Player(recording, {
       onFrame: element => screen.append(element),

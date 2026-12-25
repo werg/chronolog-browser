@@ -46,6 +46,10 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), bro
     } else void companion.receive(frame)
   })
   bridge.on('share-tab', payload => void companion.shareFromExtension(payload).catch(() => {}))
+  companion.on('ext-host-input', ({ sessionId, input }: { sessionId: string; input: Record<string, unknown> }) => {
+    const type = String(input.kind ?? input.type ?? 'click') as 'click' | 'dblclick' | 'contextmenu' | 'type' | 'key' | 'wheel' | 'scroll' | 'navigate' | 'back' | 'forward'
+    bridge.queueExtHostInput(sessionId, { ...input, type })
+  })
   bridge.on('gone', () => status('The tab closed. Open it again and enter the same code to continue, or press Ctrl+C.'))
   bridge.on('locked', () => {
     status('Too many wrong codes. Stopping.')

@@ -123,6 +123,7 @@ export interface MirrorSnapshot {
   html: string
   viewport: { w: number; h: number }
   hash: string
+  canvasFrames?: Array<{ id: string; w: number; h: number; dataUrl: string }>
 }
 
 export interface MirrorInput {
@@ -633,7 +634,7 @@ export class SiteBrowser extends EventEmitter {
         const headers = await r.allHeaders().catch(() => r.headers())
         const type = headers['content-type'] ?? ''
         const at = r.url()
-        if (['script', 'stylesheet', 'image', 'font', 'media', 'document'].includes(kind)) sources.push({ url: at, type, bytes, kind, headers })
+        if (r.ok() && ['script', 'stylesheet', 'image', 'font', 'media', 'document'].includes(kind)) sources.push({ url: at, type, bytes, kind, headers })
         if (['xhr', 'fetch', 'eventsource'].includes(kind) && heardBytes + bytes.length <= MAX_HEARD) {
           const posted = req.postDataBuffer()
           heard.push({ url: at, method: req.method(), status: r.status(), headers, bytes, body: posted ? new Uint8Array(posted) : null })
@@ -1120,7 +1121,7 @@ function snapshotHere(): string {
   return `<!doctype html>${document.documentElement.outerHTML}`
 }
 
-function mirrorShotHere(): { url: string; title: string; html: string; viewport: { w: number; h: number } } {
+function mirrorShotHere(): { url: string; title: string; html: string; viewport: { w: number; h: number }; canvasFrames: Array<{ id: string; w: number; h: number; dataUrl: string }> } {
   const secretSel = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-chronolog-redact],[data-sensitive]'
   const clone = document.documentElement.cloneNode(true) as HTMLElement
   clone.querySelectorAll('script, noscript').forEach(n => n.remove())
@@ -1144,11 +1145,32 @@ function mirrorShotHere(): { url: string; title: string; html: string; viewport:
       })
     }
   })
+  // Hybrid WebGL/2D Canvas Track: tag up to 4 visible canvases and capture throttled WebP/PNG snapshots.
+  const canvasFrames: Array<{ id: string; w: number; h: number; dataUrl: string }> = []
+  const origCanvases = document.querySelectorAll('canvas')
+  const cloneCanvases = clone.querySelectorAll('canvas')
+  origCanvases.forEach((orig, i) => {
+    if (canvasFrames.length >= 4) return
+    const copy = cloneCanvases[i]
+    if (!copy || !orig.width || !orig.height) return
+    const rect = orig.getBoundingClientRect()
+    if (rect.width < 16 || rect.height < 16) return
+    const cid = orig.getAttribute('data-cb-canvas-id') || `c${i}`
+    copy.setAttribute('data-cb-canvas-id', cid)
+    try {
+      let dataUrl = orig.toDataURL('image/webp', 0.72)
+      if (!dataUrl || dataUrl === 'data:,' || dataUrl.length > 256_000) dataUrl = orig.toDataURL('image/jpeg', 0.68)
+      if (dataUrl && dataUrl !== 'data:,' && dataUrl.length <= 256_000) {
+        canvasFrames.push({ id: cid, w: orig.width, h: orig.height, dataUrl })
+      }
+    } catch { /* tainted cross-origin canvas */ }
+  })
   return {
     url: location.href,
     title: document.title,
     html: `<!doctype html>${clone.outerHTML}`,
     viewport: { w: window.innerWidth, h: window.innerHeight },
+    canvasFrames,
   }
 }
 

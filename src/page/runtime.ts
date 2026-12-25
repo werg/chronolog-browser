@@ -6,6 +6,8 @@
 // Compiled to one self-contained script and written into the frame.
 import type { Anchor, Cover, DocumentHead, PageOp, Pointer, Px, Sum, View } from '../types.js'
 import { aboutCookies, refuses } from '../shared/consent.js'
+import { compileSharedLensesCss, type LensActionGuard, type SharedLens } from '../shared/lenses.js'
+import { applyCanvasFrames, morphElement, type CanvasFrame, type MorphElement, type MorphRoot } from '../shared/morph.js'
 import { digest } from '../shared/requests.js'
 import { rewriteHtml } from '../rewriter/html-rewriter.js'
 import { rewriteJsDetailed } from '../rewriter/js-rewriter.js'
@@ -371,6 +373,47 @@ type Bag = Record<PropertyKey, any>
       if (!extraHides.size) document.getElementById('cb-hide')?.remove()
       applyHides()
       look()
+    }
+    // ---- Shared Multiplayer Web Lenses ----
+    let activeLenses: SharedLens[] = []
+    let activeGuards: LensActionGuard[] = []
+    const applyLenses = (): void => {
+      const enabled = activeLenses.filter(l => l.enabled)
+      activeGuards = enabled.flatMap(l => l.actionGuards ?? [])
+      const css = compileSharedLensesCss(enabled)
+      let style = document.getElementById('cb-lenses')
+      if (!css) {
+        style?.remove()
+        return
+      }
+      if (!style) {
+        style = document.createElement('style')
+        style.id = 'cb-lenses'
+        ;(document.head || document.documentElement)?.append(style)
+      }
+      if (style.textContent !== css) style.textContent = css
+    }
+    const setLenses = (lenses: SharedLens[]): void => {
+      activeLenses = Array.isArray(lenses) ? lenses : []
+      applyLenses()
+    }
+    const checkActionGuard = (event: Event): boolean => {
+      if (!activeGuards.length || !event.isTrusted) return false
+      const target = targetOf(event)
+      if (!target) return false
+      for (const guard of activeGuards) {
+        try {
+          if (target.matches(guard.selector) || target.closest(guard.selector)) {
+            if (!window.confirm(guard.message || 'Confirm this action?')) {
+              event.preventDefault()
+              event.stopImmediatePropagation()
+              return true
+            }
+            return false
+          }
+        } catch { /* skip malformed guard selector */ }
+      }
+      return false
     }
     const applyHides = (): void => {
       if (!extraHides.size) return
@@ -1720,7 +1763,8 @@ type Bag = Record<PropertyKey, any>
     }
     const onLoadError = (event: Event): void => {
       const el = event.target
-      if (el instanceof HTMLImageElement && isWeb(pictured(el)) && !el.src.startsWith('blob:')) {
+      // The page still reads `src` as the site address. The file itself is a blob once it arrived.
+      if (el instanceof HTMLImageElement && isWeb(pictured(el)) && !(apply(realGet, el, ['src']) as string | null)?.startsWith('blob:')) {
         if (!event.isTrusted) return
         event.stopImmediatePropagation()
         showImage(el)
@@ -1964,13 +2008,13 @@ type Bag = Record<PropertyKey, any>
     /** Watching only: the page scrolls, and nothing else happens to it. */
     let may = { act: true, secrets: true, refuse: false }
 
-    // ---- Pointing at something that should go (or be blurred) ----
+    // ---- Pointing at something that should go, be blurred, or be clipped to the Synthesis Board ----
     let picking = false
-    let pickMode: 'hide' | 'blur' = 'hide'
+    let pickMode: 'hide' | 'blur' | 'clip' = 'hide'
     /** When someone last did something here, other than what is repeated from before. */
     let actedAt = -Infinity
     let picked: Element | null = null
-    const pick = (on: boolean, mode: 'hide' | 'blur' = 'hide'): void => {
+    const pick = (on: boolean, mode: 'hide' | 'blur' | 'clip' = 'hide'): void => {
       picking = on
       pickMode = mode
       picked = null
@@ -2004,8 +2048,19 @@ type Bag = Record<PropertyKey, any>
         const box = picked?.getBoundingClientRect()
         post({ t: 'picking', box: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null })
       } else if (event.type === 'click' && picked) {
-        const label = ((picked as HTMLElement).innerText || picked.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80)
-        post({ t: 'picked', selector: selectorOf(picked), label, mode: pickMode })
+        if (pickMode === 'clip') {
+          const text = ((picked as HTMLElement).innerText || picked.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600)
+          const heading = picked.querySelector('h1,h2,h3,h4,[role="heading"],a[href]')
+          const title = ((heading as HTMLElement | null)?.innerText || picked.getAttribute('aria-label') || text.split('\n')[0] || document.title || here.href).replace(/\s+/g, ' ').trim().slice(0, 120)
+          const img = picked.querySelector('img') as HTMLImageElement | null
+          const image = img ? (apply(realGet, img, ['data-cb-src']) as string | null) || img.src || '' : ''
+          const link = picked instanceof HTMLAnchorElement ? picked : picked.querySelector('a[href]')
+          const href = link ? absolute(apply(realGet, link, ['href']) || here.href) : here.href
+          post({ t: 'clipped', card: { url: isWeb(href) ? href : here.href, title, text, image: isWeb(image) ? image : '', anchor: anchorOf(picked) } })
+        } else {
+          const label = ((picked as HTMLElement).innerText || picked.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+          post({ t: 'picked', selector: selectorOf(picked), label, mode: pickMode })
+        }
         pick(false)
       }
     }
@@ -2025,6 +2080,7 @@ type Bag = Record<PropertyKey, any>
     let warnedWatching = false
     const onAny = (event: Event): void => {
       if (picking && event.isTrusted) return onPick(event)
+      if ((event.type === 'click' || event.type === 'submit') && checkActionGuard(event)) return
       if (event.type === 'pointermove') return
       if (event.isTrusted) actedAt = performance.now()
       // Non-destructive spotlight ping: Alt+Click (or Spotlight toggle) highlights without clicking.
@@ -3072,7 +3128,8 @@ type Bag = Record<PropertyKey, any>
       } else if (data.t === 'view') try { lookAt(data.v) } catch { /* not a place this page has */ }
       else if (data.t === 'where') tellView()
       else if (data.t === 'hides') setHides(data.selectors as Array<string | { selector: string; mode?: 'hide' | 'blur' }>)
-      else if (data.t === 'pick') pick(Boolean(data.on), data.mode === 'blur' ? 'blur' : 'hide')
+      else if (data.t === 'lenses') setLenses(data.lenses as SharedLens[])
+      else if (data.t === 'pick') pick(Boolean(data.on), data.mode === 'blur' ? 'blur' : data.mode === 'clip' ? 'clip' : 'hide')
       else if (data.t === 'highlight') flashHighlight((data.at as Anchor) ?? null, String(data.color || '#0f5c6e'))
       else if (data.t === 'mirror-patch' && start.mirror) {
         keep(data.blobs ?? [])
@@ -3082,8 +3139,12 @@ type Bag = Record<PropertyKey, any>
         if (doc.body && document.body) {
           const sx = scrollX
           const sy = scrollY
-          document.body.innerHTML = doc.body.innerHTML
+          morphElement(document.body as unknown as MorphElement, doc.body as unknown as MorphElement)
+          if (Array.isArray(data.canvasFrames) && data.canvasFrames.length) {
+            applyCanvasFrames(document as unknown as MorphRoot, data.canvasFrames as CanvasFrame[])
+          }
           applyHides()
+          applyLenses()
           window.scrollTo({ left: sx, top: sy, behavior: 'instant' })
           plotSoon()
         }

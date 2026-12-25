@@ -2,7 +2,7 @@
 // The frame a shared page lives in, seen from outside: it holds the downloads, answers the
 // runtime's questions through `link`, and feeds it other people's actions in the log's order.
 import RUNTIME from 'cb:runtime'
-import type { Anchor, Cover, Hide, PageHead, PageOp, Pointer, Sum, View } from '../types.js'
+import type { Anchor, CanvasFrame, Cover, Hide, PageHead, PageOp, Pointer, SharedLens, Sum, View } from '../types.js'
 import { unpack } from './unpack.js'
 import type { Frame, Head } from '../shared/wire.js'
 
@@ -37,6 +37,8 @@ export interface SandboxHandlers {
   /** Where the element is that would go, while this person points at one; null once that is over. */
   onPicking?(box: { x: number; y: number; width: number; height: number } | null): void
   onPicked?(hide: { selector: string; label: string; mode?: 'hide' | 'blur' }): void
+  /** The user clipped an entity/card to the multi-tab Synthesis Board. */
+  onClipped?(card: { url: string; title: string; text: string; image?: string; anchor?: Anchor }): void
   /** The user selected text and may choose to highlight it for everyone. */
   onSelected?(selection: { quote: string; at?: Anchor } | null): void
   /** The hoster opened or closed a native file picker. */
@@ -137,6 +139,8 @@ export class Sandbox {
   private readonly sockets = new Set<string>()
   /** What the hoster took off or blurred on the page: also for documents that are yet to open. */
   private hides: Array<{ selector: string; mode?: 'hide' | 'blur' }> = []
+  /** Active shared multiplayer Web Lenses applied to every document in this sandbox. */
+  private lenses: SharedLens[] = []
   private closed = false
   private answered = false
   private loaded = false
@@ -182,7 +186,7 @@ export class Sandbox {
   }
 
   private async begin(port: MessagePort, frame: number[], head: PageHead | Omit<PageHead, 'id' | 'seed' | 'now'>, html: string, still = false): Promise<void> {
-    const doc: Doc = { port, frame, has: new Set(), ready: false, queue: [{ t: 'hides', selectors: this.hides }] }
+    const doc: Doc = { port, frame, has: new Set(), ready: false, queue: [{ t: 'hides', selectors: this.hides }, ...(this.lenses.length ? [{ t: 'lenses', lenses: this.lenses }] : [])] }
     this.docs.set(frame.join('.'), doc)
     port.onmessage = ({ data }) => void this.hear(doc, data as Message)
     const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
@@ -259,6 +263,7 @@ export class Sandbox {
         })
       case 'picking': return doc.frame.length ? undefined : this.on.onPicking?.(m.box ?? null)
       case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80), mode: m.mode === 'blur' ? 'blur' : 'hide' })
+      case 'clipped': return doc.frame.length ? undefined : this.on.onClipped?.(m.card as { url: string; title: string; text: string; image?: string; anchor?: Anchor })
       case 'selected': return doc.frame.length ? undefined : this.on.onSelected?.(m.quote ? { quote: String(m.quote).slice(0, 160), at: m.at as Anchor | undefined } : null)
       case 'file-picking': return this.on.onFilePicking?.(Boolean(m.on))
       case 'mirror-input': return this.on.onMirrorInput?.(m.input as Record<string, unknown>)
@@ -338,15 +343,21 @@ export class Sandbox {
     }
   }
 
-  /** Patches a mirrored page's DOM in place without reloading the iframe. */
-  async patchMirror(head: PageHead, html: string): Promise<void> {
+  /** Patches a mirrored page's DOM in place without reloading the iframe (with optional WebGL canvas frames). */
+  async patchMirror(head: PageHead, html: string, canvasFrames?: CanvasFrame[]): Promise<void> {
     if (this.closed || !this.mirror) return
     const doc = this.docs.get('')
     if (!doc) return
     const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
     if (this.closed) return
     for (const [hash] of blobs) doc.has.add(hash)
-    this.tell([], { t: 'mirror-patch', html, blobs, needs: head.needs })
+    this.tell([], { t: 'mirror-patch', html, blobs, needs: head.needs, ...(canvasFrames?.length ? { canvasFrames } : {}) })
+  }
+
+  /** Applies active shared multiplayer Web Lenses to all frames in this sandbox. */
+  setLenses(lenses: SharedLens[]): void {
+    this.lenses = lenses
+    for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'lenses', lenses })
   }
 
   /** Highlights an anchored element briefly when a collaborator shares a text highlight. */
@@ -469,8 +480,8 @@ export class Sandbox {
   /** The same things are off here as in another copy of the page. */
   hideAll(like: Sandbox): void { this.hides = like.hides }
 
-  /** The next click takes what is there off (or blurs it on) the page. */
-  pick(on: boolean, mode: 'hide' | 'blur' = 'hide'): void { this.tell([], { t: 'pick', on, mode }) }
+  /** The next click hides, blurs, or clips the clicked element to the Synthesis Board. */
+  pick(on: boolean, mode: 'hide' | 'blur' | 'clip' = 'hide'): void { this.tell([], { t: 'pick', on, mode }) }
   /** Non-destructive spotlight pointer mode: clicking highlights without triggering page actions. */
   setSpotlight(on: boolean): void { this.tell([], { t: 'spotlight', on }) }
   /** Local page mute: silences video/audio on this tab without affecting others. */

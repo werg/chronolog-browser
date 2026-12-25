@@ -4,11 +4,11 @@
 // the state holds the open page's actions. Sharing that is not recorded runs through this too, in the
 // hoster's tab.
 export const BROWSER_REDUCER_SOURCE: string = `
-const MAX_OPS = 4096, MAX_SEATS = 64, MAX_PAGES = 64, MAX_TEXT = 65536, MAX_PINS = 64, MAX_MARKS = 128;
+const MAX_OPS = 4096, MAX_SEATS = 64, MAX_PAGES = 64, MAX_TEXT = 65536, MAX_PINS = 64, MAX_MARKS = 128, MAX_LENSES = 16, MAX_BOARD = 64;
 const KINDS = ['click', 'text', 'check', 'select', 'key', 'drag', 'wheel', 'back', 'media', 'dnd'];
-const EMPTY = { version: 2, host: null, hostSession: null, since: 0, newcomers: 'controller', seats: {}, page: null, pages: [], ops: [], opSeq: 0, pins: [], marks: [] };
+const EMPTY = { version: 2, host: null, hostSession: null, since: 0, newcomers: 'controller', seats: {}, page: null, pages: [], ops: [], opSeq: 0, pins: [], marks: [], lenses: [], board: [] };
 
-const base = s => (s && typeof s === 'object' && s.version === 2 ? { pins: [], marks: [], ...s } : EMPTY);
+const base = s => (s && typeof s === 'object' && s.version === 2 ? { pins: [], marks: [], lenses: [], board: [], ...s } : EMPTY);
 const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const role = v => (v === 'viewer' ? 'viewer' : 'controller');
@@ -92,6 +92,107 @@ export default {
       return ok({ marks: [...s.marks, mark].slice(-MAX_MARKS) });
     }
 
+    // Shared multiplayer Web Lenses: apply, toggle, or remove adaptations for everyone in the room.
+    if (cmd === 'lens') {
+      if (!has(s.seats, author) && author !== s.host) return no('seat_required');
+      const action = text(input.action, 20) || 'upsert';
+      const id = text(input.id || (input.lens && input.lens.id), 80);
+      if (!id) return no('invalid_lens');
+      if (action === 'remove') {
+        const target = s.lenses.find(l => l.id === id);
+        if (!target) return ok({});
+        if (target.author !== author && !mayAct(s, author)) return no('seat_required');
+        return ok({ lenses: s.lenses.filter(l => l.id !== id) });
+      }
+      if (action === 'toggle') {
+        if (!s.lenses.some(l => l.id === id)) return ok({});
+        return ok({ lenses: s.lenses.map(l => (l.id === id ? { ...l, enabled: Boolean(input.enabled) } : l)) });
+      }
+      const raw = input.lens && typeof input.lens === 'object' ? input.lens : null;
+      if (!raw || JSON.stringify(raw).length > 32768) return no('too_large');
+      const lens = {
+        id,
+        name: text(raw.name, 80) || id,
+        description: text(raw.description, 240),
+        policy: raw.policy === 'autonomous' ? 'autonomous' : 'readonly',
+        ...(typeof raw.css === 'string' ? { css: raw.css.slice(0, 16384) } : {}),
+        ...(Array.isArray(raw.hides) ? { hides: raw.hides.slice(0, 32).map(x => text(x, 200)).filter(Boolean) } : {}),
+        ...(Array.isArray(raw.blurs) ? { blurs: raw.blurs.slice(0, 32).map(x => text(x, 200)).filter(Boolean) } : {}),
+        ...(Array.isArray(raw.actionGuards) ? {
+          actionGuards: raw.actionGuards.slice(0, 16).map(g => ({
+            id: text(g && g.id, 60) || 'guard',
+            selector: text(g && g.selector, 200),
+            ...(g && g.label ? { label: text(g.label, 80) } : {}),
+            message: text(g && g.message, 200) || 'Confirm this action?',
+          })).filter(g => g.selector),
+        } : {}),
+        enabled: raw.enabled !== false,
+        author,
+        ...(raw.signature && typeof raw.signature === 'object' ? { signature: raw.signature } : {}),
+      };
+      const exists = s.lenses.some(l => l.id === id);
+      const lenses = exists ? s.lenses.map(l => (l.id === id ? lens : l)) : [...s.lenses, lens].slice(-MAX_LENSES);
+      return ok({ lenses });
+    }
+
+    // Multi-tab Synthesis Canvas / comparison board: clip, vote, annotate, and remove cards across sites.
+    if (cmd === 'board-add') {
+      if (!has(s.seats, author) && author !== s.host) return no('seat_required');
+      const raw = input.card && typeof input.card === 'object' ? input.card : input;
+      const url = text(raw.url, 4096);
+      const title = text(raw.title, 160);
+      if (!url || !title) return no('invalid_card');
+      if (JSON.stringify(raw).length > 16384) return no('too_large');
+      const id = text(raw.id, 80) || (author.slice(0, 8) + '-' + atMs);
+      const card = {
+        id,
+        tabId: text(raw.tabId, 80),
+        url,
+        site: text(raw.site, 120),
+        title,
+        ...(raw.subtitle ? { subtitle: text(raw.subtitle, 160) } : {}),
+        ...(raw.price ? { price: text(raw.price, 40) } : {}),
+        ...(typeof raw.priceValue === 'number' && Number.isFinite(raw.priceValue) ? { priceValue: raw.priceValue } : {}),
+        ...(typeof raw.rating === 'number' && Number.isFinite(raw.rating) ? { rating: raw.rating } : {}),
+        ...(raw.image ? { image: text(raw.image, 2048) } : {}),
+        ...(raw.snippet ? { snippet: text(raw.snippet, 300) } : {}),
+        ...(raw.anchor && typeof raw.anchor === 'object' ? { anchor: raw.anchor } : {}),
+        tags: Array.isArray(raw.tags) ? raw.tags.slice(0, 8).map(t => text(t, 40)).filter(Boolean) : [],
+        notes: text(raw.notes, 300),
+        votes: { [author]: 1 },
+        addedBy: author,
+        addedAt: atMs,
+      };
+      return ok({ board: [...s.board.filter(c => c.id !== id), card].slice(-MAX_BOARD) });
+    }
+    if (cmd === 'board-vote') {
+      if (!has(s.seats, author) && author !== s.host) return no('seat_required');
+      const delta = input.delta === -1 ? -1 : 1;
+      const board = s.board.map(c => {
+        if (c.id !== input.id) return c;
+        const nextVotes = { ...(c.votes || {}) };
+        if (nextVotes[author] === delta) delete nextVotes[author];
+        else nextVotes[author] = delta;
+        return { ...c, votes: nextVotes };
+      });
+      return ok({ board });
+    }
+    if (cmd === 'board-note') {
+      if (!has(s.seats, author) && author !== s.host) return no('seat_required');
+      const board = s.board.map(c => (c.id === input.id ? {
+        ...c,
+        ...(input.notes !== undefined ? { notes: text(input.notes, 300) } : {}),
+        ...(Array.isArray(input.tags) ? { tags: input.tags.slice(0, 8).map(t => text(t, 40)).filter(Boolean) } : {}),
+      } : c));
+      return ok({ board });
+    }
+    if (cmd === 'board-remove') {
+      const target = s.board.find(c => c.id === input.id);
+      if (!target) return ok({});
+      if (target.addedBy !== author && author !== s.host) return no('host_only');
+      return ok({ board: s.board.filter(c => c.id !== input.id) });
+    }
+
     // The end of a recording may arrive after its hoster stopped or someone else took over.
     if (cmd === 'keep') {
       const i = s.pages.map(p => p.id === input.pageId && p.host === author).lastIndexOf(true);
@@ -120,7 +221,7 @@ export default {
     if (req && req.query === 'ops') return s.ops.filter(o => o.pageId === args.pageId && o.seq > Number(args.after || 0));
     if (req && req.query === 'pages') return s.pages;
     if (req && req.query === 'marks') return args.pageId ? s.marks.filter(m => m.pageId === args.pageId) : s.marks;
-    return { host: s.host, hostSession: s.hostSession, since: s.since || 0, newcomers: s.newcomers, page: s.page, seats: s.seats, opSeq: s.opSeq, pins: s.pins, marks: s.marks };
+    return { host: s.host, hostSession: s.hostSession, since: s.since || 0, newcomers: s.newcomers, page: s.page, seats: s.seats, opSeq: s.opSeq, pins: s.pins, marks: s.marks, lenses: s.lenses, board: s.board };
   },
 };
 `

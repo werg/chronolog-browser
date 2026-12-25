@@ -9,7 +9,9 @@ import { h, icon, type IconName } from './dom.js'
 import type { PeerLinks } from './peers.js'
 import { Room, newId, type PersonalSite, type RoomSession } from './room.js'
 import { replayView } from './replay-view.js'
-import type { Anchor, Approval, ApprovalDecision, Hide, SeatRole } from '../types.js'
+import { exportBoardCsv, exportBoardJson, filterBoardCards, scoreOfCard, sortBoardCards, type BoardSortBy } from '../shared/board.js'
+import { BUILT_IN_SHARED_LENSES, decodeSharedLens, encodeSharedLens } from '../shared/lenses.js'
+import type { Anchor, Approval, ApprovalDecision, Hide, SeatRole, SharedLens } from '../types.js'
 import CSS from './embed.css'
 
 export interface PageSession extends RoomSession {
@@ -149,12 +151,42 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     closePopovers()
     pinsButton.focus()
   })
+  const lensesPanel = h('div', { class: 'lenses hidden', role: 'region', 'aria-label': 'Shared Web Lenses' })
+  const lensesButton = button('Lenses', 'Apply live shared adaptations (Trip Compare, Senior Mode, Privacy Focus, or paste a vitamin-lens:// link) for everyone', () => {
+    const opening = lensesPanel.classList.contains('hidden')
+    closePopovers('lenses')
+    lensesPanel.classList.toggle('hidden', !opening)
+    lensesButton.setAttribute('aria-expanded', String(opening))
+    if (opening) paintLenses()
+  }, 'lens')
+  lensesButton.setAttribute('aria-expanded', 'false')
+  lensesPanel.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return
+    closePopovers()
+    lensesButton.focus()
+  })
+  const boardPanel = h('div', { class: 'board hidden', role: 'region', 'aria-label': 'Multi-tab Synthesis Board' })
+  let boardSort: BoardSortBy = 'votes'
+  let boardQuery = ''
+  const boardButton = button('Board', 'Multi-tab comparison board: clip cards from different sites, sort by price/rating/votes, and jump back', () => {
+    const opening = boardPanel.classList.contains('hidden')
+    closePopovers('board')
+    boardPanel.classList.toggle('hidden', !opening)
+    boardButton.setAttribute('aria-expanded', String(opening))
+    if (opening) paintBoard()
+  }, 'board')
+  boardButton.setAttribute('aria-expanded', 'false')
+  boardPanel.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return
+    closePopovers()
+    boardButton.focus()
+  })
   const catchUpButton = button('Catch up', 'Someone did something your page does not have. Open it again as it is for the others.', () => room.catchUpNow(), 'reload')
   let personal: PersonalSite[] = []
   let trustedOrigins: string[] = []
   const leftovers = h('div', { class: 'leftovers hidden', role: 'region', 'aria-label': 'Leftover overlays' })
   let look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean } | null = null
-  const closePopovers = (except?: 'people' | 'clean' | 'pins'): void => {
+  const closePopovers = (except?: 'people' | 'clean' | 'pins' | 'lenses' | 'board'): void => {
     if (except !== 'people' && !people.classList.contains('hidden')) {
       people.classList.add('hidden')
       peopleButton.setAttribute('aria-expanded', 'false')
@@ -166,6 +198,14 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     if (except !== 'pins' && !pins.classList.contains('hidden')) {
       pins.classList.add('hidden')
       pinsButton.setAttribute('aria-expanded', 'false')
+    }
+    if (except !== 'lenses' && !lensesPanel.classList.contains('hidden')) {
+      lensesPanel.classList.add('hidden')
+      lensesButton.setAttribute('aria-expanded', 'false')
+    }
+    if (except !== 'board' && !boardPanel.classList.contains('hidden')) {
+      boardPanel.classList.add('hidden')
+      boardButton.setAttribute('aria-expanded', 'false')
     }
   }
   const cleanButton = button('Clean up', 'Take something off the page for everyone, or put it back', () => {
@@ -271,9 +311,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   /** Around what would go. */
   const aim = h('i', { class: 'aim hidden' })
   const pointers = h('div', { class: 'pointers', 'aria-hidden': 'true' }, aim)
-  const stage = h('div', { class: 'stage' }, pointers, ink, pickBanner, hlBar, leftovers, people, pins, requests, notices, card)
+  const stage = h('div', { class: 'stage' }, pointers, ink, pickBanner, hlBar, leftovers, people, pins, lensesPanel, boardPanel, requests, notices, card)
   const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), tabBar,
-    h('div', { class: 'top' }, form, pinsButton, peopleButton, muteButton, soloButton, recordingsButton, stopButton),
+    h('div', { class: 'top' }, form, boardButton, pinsButton, lensesButton, peopleButton, muteButton, soloButton, recordingsButton, stopButton),
     h('div', { class: 'strip' }, status, spotlightButton, drawButton, matchViewButton, bookmarkButton, cleanButton, catchUpButton, takeOverButton, handButton, followButton, gatherButton, prepareButton, refuseButton, showButton), stage)
   container.append(root)
 
@@ -374,7 +414,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
 
   root.addEventListener('pointerdown', ev => {
     const path = ev.composedPath()
-    if (!path.includes(people) && !path.includes(peopleButton) && !path.includes(leftovers) && !path.includes(cleanButton) && !path.includes(pins) && !path.includes(pinsButton)) closePopovers()
+    if (!path.includes(people) && !path.includes(peopleButton) && !path.includes(leftovers) && !path.includes(cleanButton) && !path.includes(pins) && !path.includes(pinsButton) && !path.includes(lensesPanel) && !path.includes(lensesButton) && !path.includes(boardPanel) && !path.includes(boardButton)) closePopovers()
   })
 
   form.addEventListener('submit', ev => {
@@ -677,6 +717,12 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     const pinCount = s?.pins?.length ?? 0
     pinsButton.hidden = !live || !room.isMember || room.preparing
     pinsButton.lastElementChild!.textContent = pinCount ? `Pins (${pinCount})` : 'Pins'
+    const activeLensCount = (s?.lenses ?? []).filter(l => l.enabled).length
+    lensesButton.hidden = !live || !room.isMember || room.preparing
+    lensesButton.lastElementChild!.textContent = activeLensCount ? `Lenses (${activeLensCount})` : 'Lenses'
+    const boardCount = s?.board?.length ?? 0
+    boardButton.hidden = !live || !room.isMember || room.preparing
+    boardButton.lastElementChild!.textContent = boardCount ? `Board (${boardCount})` : 'Board'
     const shared = live && Boolean(room.page) && !room.solo && !room.preparing
     spotlightButton.hidden = !shared || !room.mayAct() || !canWrite()
     spotlightButton.setAttribute('aria-pressed', String(room.spotlight))
@@ -709,7 +755,112 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     status.dataset.state = !live ? '' : room.solo || alone ? 'solo' : (room.isHost ? room.host : room.link === 'open') ? 'on' : room.link === 'connecting' ? 'wait' : 'off'
     paintPeople()
     if (!pins.classList.contains('hidden')) paintPins()
+    if (!lensesPanel.classList.contains('hidden')) paintLenses()
+    if (!boardPanel.classList.contains('hidden')) paintBoard()
     paintLook()
+  }
+
+  let lensesShown = ''
+  function paintLenses(): void {
+    const current = room.summary?.lenses ?? []
+    const key = JSON.stringify([current, canWrite()])
+    if (key === lensesShown) return
+    lensesShown = key
+    const byId = new Map<string, SharedLens>(current.map(l => [l.id, l]))
+    const shareInput = h('input', { type: 'text', class: 'pin-note', placeholder: 'Paste vitamin-lens://v1/… link to apply for everyone' }) as HTMLInputElement
+    const importForm = h('form', { class: 'pin-form' }, shareInput, h('button', { type: 'submit', class: 'primary' }, 'Apply'))
+    importForm.addEventListener('submit', ev => {
+      ev.preventDefault()
+      const decoded = decodeSharedLens(shareInput.value.trim())
+      if (!decoded) return notice('Could not decode that Web Lens link.')
+      void room.applyLens({ ...decoded, enabled: true }).then(ok => {
+        if (ok) { shareInput.value = ''; notice(`Applied shared lens “${decoded.name}” for everyone.`) }
+      })
+    })
+    const customLenses = current.filter(l => !BUILT_IN_SHARED_LENSES.some(b => b.id === l.id))
+    const row = (preset: SharedLens, removable: boolean): HTMLElement => {
+      const liveLens = byId.get(preset.id)
+      const on = Boolean(liveLens?.enabled)
+      const effective = liveLens ?? preset
+      return h('div', { class: 'pin-item' },
+        h('div', { class: 'pin-main' },
+          h('strong', {}, `${effective.name}${on ? ' · active' : ''}`),
+          h('span', { class: 'small' }, effective.description)),
+        h('div', { class: 'pin-actions' },
+          button(on ? 'Off' : 'On', on ? `Disable ${effective.name} for everyone` : `Enable ${effective.name} for everyone`, () => {
+            if (liveLens) void room.toggleLens(effective.id, !on)
+            else void room.applyLens({ ...preset, enabled: true })
+          }),
+          button('Copy link', `Copy vitamin-lens:// share link to keep ${effective.name} in Vitamin Browser`, () => {
+            const link = encodeSharedLens(effective)
+            void navigator.clipboard?.writeText(link).then(() => notice(`Copied ${effective.name} link for Vitamin Browser.`)).catch(() => notice(link))
+          }),
+          removable ? button('×', `Remove ${effective.name}`, () => void room.removeLens(effective.id)) : null))
+    }
+    lensesPanel.replaceChildren(
+      h('strong', {}, 'Shared Web Lenses (Co-Adapted View)'),
+      h('span', { class: 'small' }, 'Every participant immediately sees active lenses. Copy any lens link to keep it in Vitamin Browser after the call.'),
+      ...BUILT_IN_SHARED_LENSES.map(p => row(p, false)),
+      ...customLenses.map(c => row(c, true)),
+      ...(canWrite() ? [importForm] : []),
+    )
+  }
+
+  let boardShown = ''
+  function paintBoard(): void {
+    const raw = room.summary?.board ?? []
+    const key = JSON.stringify([raw, boardSort, boardQuery, Boolean(room.page), room.mayAct(), canWrite()])
+    if (key === boardShown) return
+    boardShown = key
+    const shown = sortBoardCards(filterBoardCards(raw, { query: boardQuery }), boardSort)
+    const searchInput = h('input', { type: 'search', class: 'pin-note', placeholder: 'Filter cards…', value: boardQuery }) as HTMLInputElement
+    searchInput.addEventListener('input', () => { boardQuery = searchInput.value; boardShown = ''; paintBoard() })
+    const sortSel = h('select', { 'aria-label': 'Sort board' },
+      ...([['votes', 'Top voted'], ['price-asc', 'Price ↑'], ['price-desc', 'Price ↓'], ['rating', 'Rating'], ['recent', 'Recent']] as Array<[BoardSortBy, string]>).map(([v, t]) => h('option', { value: v, ...(boardSort === v ? { selected: true } : {}) }, t))) as HTMLSelectElement
+    sortSel.addEventListener('change', () => { boardSort = sortSel.value as BoardSortBy; boardShown = ''; paintBoard() })
+    const download = (filename: string, content: string, mime: string): void => {
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([content], { type: mime }))
+      a.download = filename
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+    }
+    const toolbar = h('div', { class: 'board-bar' },
+      button('Clip card', 'Click any listing, flight, or item on the page to add it to this comparison board', () => {
+        closePopovers()
+        pickBannerText.textContent = 'Click any listing, flight, or card on the page to clip it to the Board.'
+        room.pick(true, 'clip')
+        root.classList.add('picking')
+        pickBanner.classList.remove('hidden')
+        room.page?.sandbox.element.focus({ preventScroll: true })
+        notice('Click any card to clip it to the Synthesis Board. Escape cancels.')
+      }, 'plus'),
+      searchInput,
+      sortSel,
+      ...(raw.length ? [
+        button('CSV', 'Export comparison board as CSV', () => download('synthesis-board.csv', exportBoardCsv(shown), 'text/csv'), 'export'),
+        button('JSON', 'Export comparison board as JSON', () => download('synthesis-board.json', exportBoardJson(shown), 'application/json')),
+      ] : []),
+    )
+    boardPanel.replaceChildren(
+      h('strong', {}, 'Synthesis Board (Cross-Site Compare)'),
+      toolbar,
+      ...(shown.length ? shown.map(card => {
+        const score = scoreOfCard(card)
+        const myVote = card.votes?.[me]
+        const meta = [card.site, card.price, card.rating !== undefined ? `★ ${card.rating}` : ''].filter(Boolean).join(' · ')
+        return h('div', { class: 'board-card' },
+          h('div', { class: 'pin-main' },
+            h('strong', {}, card.title),
+            meta ? h('span', { class: 'small' }, meta) : null,
+            card.snippet ? h('span', { class: 'small' }, card.snippet.slice(0, 120)) : null,
+            card.notes ? h('span', { class: 'small' }, `Note: ${card.notes}`) : null),
+          h('div', { class: 'pin-actions' },
+            button(`▲ ${score}`, myVote === 1 ? 'Remove upvote' : 'Upvote', () => void room.voteBoardCard(card.id, 1)),
+            button('Jump', 'Jump back to this item on its source tab', () => { room.jumpToBoardCard(card); closePopovers() }),
+            card.addedBy === me || room.isHost ? button('×', `Remove ${card.title}`, () => void room.removeBoardCard(card.id)) : null))
+      }) : [h('span', { class: 'small' }, 'Click “Clip card” to pull rentals, flights, restaurants, or posts from different tabs into one side-by-side comparison board.')]),
+    )
   }
 
   let pinsShown = ''
