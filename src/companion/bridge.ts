@@ -15,20 +15,87 @@ export const createPairingCode = (): string => String(randomInt(0, 100_000_000))
 
 export interface Tab { device: string; origin: string }
 
-/** Emits `tab` (Tab), `frame` (Frame), `gone`, and `locked`. One tab at a time; the first fixes the page's origin. */
+export interface BridgeInfo {
+  browser?: string
+  url?: string
+}
+
+export interface SharedTabPayload {
+  url: string
+  title?: string
+  html?: string
+  mirror?: boolean
+  viewport?: { w: number; h: number }
+}
+
+const MAX_EXTENSION_BODY = 16 * 1024 * 1024
+const EXT_ORIGIN = /^(?:chrome-extension|moz-extension|safari-web-extension):\/\/|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/
+
+/** Emits `tab` (Tab), `frame` (Frame), `share-tab` (SharedTabPayload), `gone`, and `locked`. One tab at a time; the first fixes the page's origin. */
 export class Bridge extends EventEmitter {
   readonly code: string
   port: number
-  private readonly server = http.createServer((_req, res) => res.writeHead(404).end())
+  private readonly info?: () => BridgeInfo
+  private readonly server = http.createServer((req, res) => {
+    const host = req.headers.host ?? ''
+    const origin = req.headers.origin ?? ''
+    const okHost = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)
+    const okOrigin = !origin || /^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost|[a-z0-9.-]+\.localhost)(:|$)|^(?:chrome-extension|moz-extension|safari-web-extension):\/\//.test(origin)
+    if (req.url === '/status' && okHost && okOrigin) {
+      if (origin) {
+        res.setHeader('access-control-allow-origin', origin)
+        res.setHeader('vary', 'origin')
+      }
+      res.setHeader('access-control-allow-methods', 'GET, OPTIONS')
+      if (req.method === 'OPTIONS') return res.writeHead(204).end()
+      if (req.method === 'GET') {
+        res.setHeader('content-type', 'application/json')
+        // Never exposes the pairing code: only confirms a local companion is ready.
+        return res.end(JSON.stringify({ ok: true, running: true, paired: Boolean(this.current), ...(this.info?.() ?? {}) }))
+      }
+    }
+    if (req.url === '/share-tab' && okHost && (!origin || EXT_ORIGIN.test(origin))) {
+      if (origin) {
+        res.setHeader('access-control-allow-origin', origin)
+        res.setHeader('access-control-allow-headers', 'content-type')
+        res.setHeader('vary', 'origin')
+      }
+      res.setHeader('access-control-allow-methods', 'POST, OPTIONS')
+      if (req.method === 'OPTIONS') return res.writeHead(204).end()
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = []
+        let total = 0
+        req.on('data', (chunk: Buffer) => {
+          total += chunk.length
+          if (total <= MAX_EXTENSION_BODY) chunks.push(chunk)
+        })
+        req.on('end', () => {
+          if (total > MAX_EXTENSION_BODY) return res.writeHead(413).end()
+          try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as SharedTabPayload
+            if (!payload?.url || !/^https?:\/\//i.test(payload.url)) return res.writeHead(400).end()
+            this.emit('share-tab', payload)
+            res.setHeader('content-type', 'application/json')
+            res.end(JSON.stringify({ ok: true }))
+          } catch {
+            res.writeHead(400).end()
+          }
+        })
+        return
+      }
+    }
+    res.writeHead(404).end()
+  })
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES, handleProtocols: p => (p.has(BRIDGE_PROTOCOL) ? BRIDGE_PROTOCOL : false) })
   private origin: string | null = null
   private current: WebSocket | null = null
   private wrong = 0
 
-  constructor({ port, code = createPairingCode() }: { port: number; code?: string }) {
+  constructor({ port, code = createPairingCode(), info }: { port: number; code?: string; info?: () => BridgeInfo }) {
     super()
     this.port = port
     this.code = code
+    this.info = info
     this.server.on('upgrade', (req, socket, head) => {
       const origin = req.headers.origin ?? ''
       const refuse = (status: string): void => { socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`) }

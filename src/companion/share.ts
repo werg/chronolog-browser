@@ -21,7 +21,9 @@ const NAMES: Record<BrowserName, string> = { chrome: 'Google Chrome', chromium: 
 export async function share({ port = 4174, code, guard = new NetworkGuard(), browser: use = {}, ...options }: Omit<CompanionOptions, 'guard' | 'browser'> & {
   guard?: NetworkGuard; port?: number; code?: string; browser?: Omit<SiteBrowserOptions, 'guard'>
 }): Promise<Share> {
-  const bridge = new Bridge({ port, code })
+  let currentUrl = options.url
+  let browserLabel = ''
+  const bridge = new Bridge({ port, code, info: () => ({ browser: browserLabel, url: currentUrl }) })
   const browser = new SiteBrowser({ ...use, guard })
   try {
     await browser.start(options.loginOrigins?.keys().next().value)
@@ -29,6 +31,7 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), bro
     await browser.close()
     throw err
   }
+  browserLabel = use.cdp ? 'your running Chrome' : NAMES[browser.name!]
   const companion = new Companion({ ...options, guard, browser })
   const events = new EventEmitter()
   const status = (message: string): void => { events.emit('status', message) }
@@ -42,13 +45,14 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), bro
       events.emit('stopped')
     } else void companion.receive(frame)
   })
+  bridge.on('share-tab', payload => void companion.shareFromExtension(payload).catch(() => {}))
   bridge.on('gone', () => status('The tab closed. Open it again and enter the same code to continue, or press Ctrl+C.'))
   bridge.on('locked', () => {
     status('Too many wrong codes. Stopping.')
     events.emit('stopped')
   })
   companion.on('frame', (bytes: Uint8Array) => bridge.send(bytes))
-  companion.on('opened', (url: string) => status(`Showing ${url}`))
+  companion.on('opened', (url: string) => { currentUrl = url; status(`Showing ${url}`) })
   try {
     await bridge.start()
   } catch (err) {
@@ -58,7 +62,7 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), bro
   return Object.assign(events, {
     code: bridge.code,
     port: bridge.port,
-    browser: use.cdp ? 'your running Chrome' : NAMES[browser.name!],
+    browser: browserLabel,
     close: async () => {
       await bridge.close()
       await companion.close()
@@ -67,3 +71,5 @@ export async function share({ port = 4174, code, guard = new NetworkGuard(), bro
   })
 }
 export { NetworkGuard }
+export { BROWSERS, loadPlaywright, type BrowserName, type PlaywrightLike } from './browser.js'
+export { buildShareUri, handlerInstallSpec, installProtocolHandler, parseShareUri, SCHEME, type CredMode, type HandlerSpec, type ParsedShareUri } from './launcher.js'

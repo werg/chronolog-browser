@@ -36,6 +36,11 @@ export interface RewriteHtmlOptions {
   unminify?: (code: string) => string
   /** The shared document, when it differs from the address relative URLs resolve against. */
   pageUrl?: string
+  /**
+   * True when the HTML is the settled DOM: scripts stay in place but do not run until the
+   * runtime hooks them into that DOM.
+   */
+  holdScripts?: boolean
 }
 
 interface Context {
@@ -47,6 +52,7 @@ interface Context {
   importMap: Record<string, string>
   embed: boolean
   unminify?: (code: string) => string
+  holdScripts: boolean
 }
 
 interface Attr {
@@ -379,6 +385,10 @@ function rewriteTag(html: string, tag: Tag, context: Context): string | null {
     if (value === null) continue
     let next = value
     let as = html.slice(attr.nameStart, attr.nameStart + name.length)
+    if (context.holdScripts && tag.name === 'script' && name === 'type' && scriptType(tag)) {
+      edit(attr.nameStart, attr.end, `type="${scriptType(tag) === 'module' ? 'application/cb-module' : 'application/cb-script'}"`)
+      continue
+    }
     const kind = name === 'src' && tag.name === 'script' ? scriptType(tag)
       : name === 'href' && /(?:^|\s)stylesheet(?:\s|$)/i.test(rel) ? 'style' : null
     if (kind) {
@@ -402,6 +412,11 @@ function rewriteTag(html: string, tag: Tag, context: Context): string | null {
     else if (name.startsWith('on')) next = rewriteHandler(value, baseUrl)
     else if (name === 'http-equiv' && httpEquiv === 'refresh') as = 'data-cb-refresh'
     if (next !== value || as === 'data-cb-refresh') edit(attr.nameStart, attr.end, `${as}="${escapeAttr(next)}"`)
+  }
+  if (context.holdScripts && tag.name === 'script' && scriptType(tag) && !tag.attrs.some(a => a.name === 'type')) {
+    const type = scriptType(tag) === 'module' ? 'application/cb-module' : 'application/cb-script'
+    out.push(html.slice(copied, tag.end - 1), ` type="${type}"`, html.slice(tag.end - 1, tag.end))
+    copied = tag.end
   }
   if (!out.length) return null
   out.push(html.slice(copied, tag.end))
@@ -428,7 +443,7 @@ function rewriteBody(tag: Tag, body: string, context: Context): string {
   return code
 }
 
-export function rewriteHtml(html: string, url: string, { embed = true, unminify, pageUrl }: RewriteHtmlOptions = {}): RewrittenHtml {
+export function rewriteHtml(html: string, url: string, { embed = true, unminify, pageUrl, holdScripts = false }: RewriteHtmlOptions = {}): RewrittenHtml {
   const { tags } = tokenize(html)
   let baseUrl = url
   const base = tags.find(t => t.name === 'base' && attrValue(t, 'href') !== null)
@@ -437,7 +452,7 @@ export function rewriteHtml(html: string, url: string, { embed = true, unminify,
       baseUrl = new URL(attrValue(base, 'href')!.trim(), url).href
     } catch { /* ignored, as browsers do */ }
   }
-  const context: Context = { baseUrl, pageUrl: pageUrl ?? url, needs: [], imports: [], importMap: {}, embed, unminify }
+  const context: Context = { baseUrl, pageUrl: pageUrl ?? url, needs: [], imports: [], importMap: {}, embed, unminify, holdScripts }
   const out: string[] = []
   let copied = 0
   let skipUntil = 0

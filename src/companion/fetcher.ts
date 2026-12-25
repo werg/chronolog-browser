@@ -4,7 +4,8 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import type { Approval, ApprovalDecision, BrowserCookie } from '../types.js'
-import { NoAnswer, type Ask, type Got, type SiteBrowser, type SiteSocket, type World } from './browser.js'
+import { NoAnswer, type Ask, type FrameShot, type Got, type SiteBrowser, type SiteSocket, type World } from './browser.js'
+import type { Filters, Heard, Hook, Source } from './filters.js'
 import type { NetworkGuard } from './net-guard.js'
 import { changesSomething } from '../shared/requests.js'
 
@@ -35,6 +36,8 @@ export interface PageRequest {
   bare?: boolean
   /** Likewise, but only on sites where the hoster is signed in and which they did not open to others. */
   guest?: boolean
+  /** Part of another page. */
+  embedded?: boolean
 }
 
 export interface SiteResponse {
@@ -53,6 +56,11 @@ export interface SiteResponse {
    * lets every page read it. `maybe`: that shows only when someone tries.
    */
   open?: 'sure' | 'maybe'
+  html?: string
+  sources?: Source[]
+  heard?: Heard[]
+  frames?: FrameShot[]
+  hooks?: Hook[]
 }
 
 export interface PageStorage {
@@ -67,6 +75,7 @@ export interface FetcherOptions {
   loginOrigins?: Map<string, 'read-only' | 'interactive'>
   /** False: guests' submissions go out without asking. */
   ask?: boolean
+  filters?: Filters
 }
 
 const refused = (status: number, reason: string, url: string): SiteResponse =>
@@ -229,12 +238,23 @@ export class Fetcher extends EventEmitter {
     })
   }
 
+  get trustedOrigins(): string[] { return [...this.trusted] }
+
+  trustOrigin(origin: string, allow: boolean): void {
+    if (allow) {
+      this.trusted.add(origin)
+      for (const w of [...this.waiting.values()]) if (w.approval.origin === origin) w.done(true)
+    } else {
+      this.trusted.delete(origin)
+    }
+    this.emit('trusted', this.trustedOrigins)
+  }
+
   decide(id: string, decision: ApprovalDecision): void {
     const asked = this.waiting.get(id)
     if (!asked) return
     if (decision === 'origin') {
-      this.trusted.add(asked.approval.origin)
-      for (const w of [...this.waiting.values()]) if (w.approval.origin === asked.approval.origin) w.done(true)
+      this.trustOrigin(asked.approval.origin, true)
     } else asked.done(decision === 'once')
   }
 
@@ -257,6 +277,9 @@ export class Fetcher extends EventEmitter {
       guard.checkUrl(url)
       const no = await this.refusal(request)
       if (no) return refused(403, no, url)
+      if (!navigation && this.options.filters?.blocked(url, from, request.mode ? 'fetch' : 'other')) {
+        return { ...refused(403, 'blocked', url), failed: true }
+      }
       await this.written
       const method = request.method.toUpperCase()
       const world = this.worldOf(request)
@@ -268,9 +291,10 @@ export class Fetcher extends EventEmitter {
           url, method, headers, body: /^(?:GET|HEAD)$/.test(method) ? null : body, from,
           ...(request.mode ? { mode: request.mode, credentials: request.credentials ?? 'same-origin' } : { mode: 'no-cors', credentials: maySee(before, from) ? 'include' : 'omit', forTag: true }),
         })
+      if (got.turnedAway) return { ...refused(got.status, 'turned-away', got.url), failed: true }
       if (got.opaque && request.mode) return { ...got, opaque: true }
       const after = await browser.cookies(world, got.url)
-      const read = this.read(got, [...before, ...after])
+      const read = { ...this.read(got, [...before, ...after]), html: got.html, sources: got.sources, heard: got.heard, frames: got.frames, hooks: got.hooks }
       // What the hoster's account shows is for the hoster to pass on.
       if (method !== 'GET' || navigation || got.status !== 200 || got.stream || !Object.keys(headers).every(k => PLAIN_HEADERS.test(k)) || this.isPersonal(url) || this.isPersonal(got.url)) return read
       const sure = got.forAll || (/\borigin\b/i.test(got.headers.vary ?? '') && await this.isForAll(world, got.url, from))
@@ -307,12 +331,30 @@ export class Fetcher extends EventEmitter {
     return { status, headers, url, bytes }
   }
 
+  /** Whether others may load this file themselves: the site lets every page read it, or that is worth a try. */
+  async shareable(url: string, headers: Record<string, string>, from: string): Promise<'sure' | 'maybe' | undefined> {
+    if (this.isPersonal(url)) return undefined
+    const world = this.worldOf({ url, from, navigation: false })
+    const sure = headers['access-control-allow-origin'] === '*' || (/\borigin\b/i.test(headers.vary ?? '') && await this.isForAll(world, url, from))
+    return sure ? 'sure' : 'maybe'
+  }
+
   /** A connection as the page at `from` would make it, or null where it may only read. */
   async socket(url: string, protocols: string[], from: string): Promise<SiteSocket | null> {
     this.options.guard.checkUrl(url, { websocket: true })
     if (this.lends(new URL(url.replace(/^ws/i, 'http')).origin) === 'read-only') return null
     await this.written
     return this.options.browser.socket(this.worldOf({ url, from }), url, protocols, from)
+  }
+
+  /** Opens a live mirrored page on the hoster's browser in the appropriate profile world. */
+  worldForNavigation(url: string): World {
+    return this.worldOf({ url, from: url, navigation: true })
+  }
+
+  /** Optionally compresses large photos via the running browser when Data Saver is on. */
+  compressImage(bytes: Uint8Array, mime: string): Promise<{ bytes: Uint8Array; type: string } | null> {
+    return this.options.browser.compressImage(bytes, mime)
   }
 
   close(): void { for (const { done } of [...this.waiting.values()]) done(false) }

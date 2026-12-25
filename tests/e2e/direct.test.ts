@@ -47,6 +47,7 @@ for (const record of [false, true]) test(`others load public files from the site
   for (const page of [ada, bob]) assert.deepEqual(await frameOf(page).locator('body').evaluate(() => Promise.all(['/who?a#b', '/led'].map(async p => (await fetch(p)).url))), [`${site.url}/who?a`, `${site.url}/led-there`])
 
   // The setting can be taken back at any time.
+  if (!(await setting.isVisible())) await ada.getByRole('button', { name: 'See who is here and who may control the page' }).click()
   await setting.click()
   await until(async () => !(await setting.isChecked()), 'switched off')
   if (!record) return

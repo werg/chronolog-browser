@@ -9,5 +9,5 @@
     "outDir": "dist",
     "declaration": true
   },
-  "include": ["src/*.ts", "src/shared/*.ts", "src/companion/*.ts", "src/rewriter/*.ts", "bin/*.ts", "tests/**/*.ts"]
+  "include": ["src/*.ts", "src/shared/*.ts", "src/companion/*.ts", "src/rewriter/*.ts", "tests/**/*.ts"]
 }

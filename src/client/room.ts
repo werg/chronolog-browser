@@ -5,13 +5,14 @@ import { alike, settled } from '../shared/alike.js'
 import { apart, zoomOf } from './address.js'
 import { HostLink } from './companion.js'
 import { loadOpen } from './direct.js'
+import { BlobMesh } from './mesh.js'
 import { acceptChannels, openChannel, type PeerChannel, type PeerLinks } from './peers.js'
 import { LiveLedger, type Signals } from './ledger.js'
 import { Recorder, type ContentStore } from './recorder.js'
 import { Recording, type History } from './recording.js'
 import { unpack } from './unpack.js'
 import { Downloads, Sandbox, type Here, type Spot } from './sandbox.js'
-import type { Approval, ApprovalDecision, BrowserSummary, Cover, Hide, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
+import type { Anchor, Approval, ApprovalDecision, BrowserSummary, Cover, Hide, MomentMark, NavState, PageHead, PageOp, PageRecord, Pointer, Sum, View } from '../types.js'
 import type { Frame, Head } from '../shared/wire.js'
 
 /** The part of a Chronolog session the view needs; `LogApplicationSession` and page sessions fit. */
@@ -33,22 +34,40 @@ export interface RoomHandlers {
   onSummary(summary: BrowserSummary): void
   onLink(state: LinkState): void
   onPage(sandbox: Sandbox): void
-  onMoved(at: { url: string; title: string }): void
+  onMoved(at: { url: string; title: string; back?: boolean; forward?: boolean }): void
   onOpening(url: string): void
+  /** Opening a page failed; restores the address bar and clears the loading state. */
+  onOpenFailed?(): void
+  /** The site at `url` does not let a shared browser in. */
+  onAway(url: string): void
   onAsk(approval: Approval): void
   onAnswered(id: string): void
   onNotice(message: string): void
   onHostEnded(reason: string): void
   /** Sites where the hoster is signed in, for the hoster to see. */
   onPersonal(sites: PersonalSite[]): void
-  /** `room.solo`, `room.behind` or `room.preparing` changed. */
+  /** Origins the hoster clicked "Always allow here" on. */
+  onTrusted?(origins: string[]): void
+  /** A signed-in site held back part of the page from guests. */
+  onHeld?(host: string): void
+  /** Shared tabs and cross-page Back/Forward availability changed. */
+  onNav?(nav: NavState): void
+  /** `room.solo`, `room.behind`, `room.preparing`, `room.muted` or `room.spotlight` changed. */
   onMode(): void
   /** Who is here, or whom this person follows, changed. */
   onPresence(): void
   /** Where the others' pointers are now, in pixels of the page's frame. */
   onSpots(spots: Spot[]): void
-  /** Someone pressed the button where they point. */
-  onTap(device: string): void
+  /** Someone pressed or spotlighted where they point. */
+  onTap(device: string, ping?: boolean): void
+  /** Ephemeral screen drawing stroke from a collaborator. */
+  onDraw?(device: string, stroke: { id: string; pts: number[]; done?: boolean }): void
+  /** The local user selected text on the page and may share it. */
+  onSelected?(selection: { quote: string; at?: Anchor } | null): void
+  /** A collaborator shared a text highlight. */
+  onHighlight?(device: string, quote: string): void
+  /** The hoster invited this person to take over hosting. */
+  onHandoff?(from: string, url: string): void
   /** Someone wants everyone to see what they see. */
   onGather(device: string): void
   /** Someone who may only watch asks the hoster for control. */
@@ -116,6 +135,26 @@ export class Room {
   behind = false
   /** The person sharing has the page alone for now: nothing of it goes to the others or into the log. */
   preparing = false
+  /** Shared tabs and cross-page navigation availability. */
+  nav: NavState = { tabs: [], canBack: false, canForward: false }
+  private soloNav = { canBack: false, canForward: false }
+  private docNav = { back: false, forward: false }
+  /** Local page mute (keeps call audio clean without muting others). */
+  muted = false
+  /** Non-destructive spotlight pointer mode. */
+  spotlight = false
+  /** Live Host DOM Mirror mode (script-free DOM stream from host browser). */
+  mirror = false
+  /** Data Saver: compress large >250kB photos to WebP on companion. */
+  compress = false
+  /** Hoster's stage dimensions for 1-to-1 responsive breakpoint matching. */
+  hostViewport: { w: number; h: number } | null = null
+  /** Device key currently choosing a file in a native file picker, if any. */
+  filePickerBy: string | null = null
+  /** Origins where submissions are always allowed while sharing. */
+  trustedOrigins: string[] = []
+  /** Who each member is currently following. */
+  readonly followMap = new Map<string, string | null>()
   channel: PeerChannel | null = null
   /** What is not recorded is known only to the tabs taking part. */
   private readonly unlogged: LiveLedger
@@ -128,6 +167,8 @@ export class Room {
   private label = ''
   private readonly answers = new Map<string, (code: string | null) => void>()
   private readonly downloads = new Downloads()
+  private readonly mesh: BlobMesh
+  private ownViewport: { w: number; h: number } | null = null
   private stopAccepting: (() => void) | null = null
   private readonly off: () => void
   private closed = false
@@ -145,6 +186,7 @@ export class Room {
     private readonly links: PeerLinks | null,
     private readonly on: RoomHandlers,
   ) {
+    this.mesh = new BlobMesh(links, this.downloads)
     this.unlogged = new LiveLedger(session.publicKeyHex, topic, session.signals?.send ? (session.signals as Signals) : undefined, device => session.isWriter?.(device) ?? false, () => void this.refresh(false).catch(() => {}))
     this.unlogged.tell = head => this.host?.broadcast(head)
     const off = session.onChange(() => void this.refresh().catch(() => {}))
@@ -380,7 +422,7 @@ export class Room {
     return true
   }
 
-  async startHosting({ url, code, newcomers, label, record }: { url: string; code: string; newcomers: 'controller' | 'viewer'; label: string; record: boolean }): Promise<void> {
+  async startHosting({ url, code, newcomers, label, record, keepRoom = false }: { url: string; code: string; newcomers: 'controller' | 'viewer'; label: string; record: boolean; keepRoom?: boolean }): Promise<void> {
     const host = await HostLink.connect(url, code, this.session.publicKeyHex, {
       onFrame: frame => { this.incoming = this.incoming.then(() => this.hear(frame)).catch(() => {}) },
       onLive: (from, frame) => this.live(from, frame),
@@ -393,7 +435,7 @@ export class Room {
       isMember: device => Boolean(this.summary?.seats[device]),
       onSum: (from, head) => void this.compare(from, head),
       onDo: (device, { id, command, input }) => {
-        const mine = ['join', 'op'].includes(String(command)) ? this.unlogged.write(device, String(command), (input ?? {}) as Record<string, unknown>) : 'browser:host_only'
+        const mine = ['join', 'op', 'pin', 'unpin', 'vote', 'mark'].includes(String(command)) ? this.unlogged.write(device, String(command), (input ?? {}) as Record<string, unknown>) : 'browser:host_only'
         if (this.unlogged.summary) this.summary = this.unlogged.summary
         return [...(command === 'join' && !mine ? [this.unlogged.whole] : []), { t: 'did', id, code: mine }]
       },
@@ -411,7 +453,7 @@ export class Room {
     if (record) {
       const { content } = this.session
       if (content && this.canRecord) this.recorder = new Recorder(content, this.downloads, async (pageId, ref) => !(await this.writeLog('keep', { pageId, ref })), url => this.isPersonal(url), message => this.on.onNotice(message))
-      const code = await this.writeLog('host', { session, since, takeOver: true, newcomers, label })
+      const code = await this.writeLog('host', { session, since, takeOver: true, keepRoom, newcomers, label })
       if (code) {
         this.stopHosting()
         throw new Error(refusal(code))
@@ -453,16 +495,93 @@ export class Room {
   /** The pages whose contents are in the log, oldest first. */
   async recordings(): Promise<PageRecord[]> { return this.canRecord ? (await this.query<PageRecord[]>('pages')).filter(p => p.kept) : [] }
 
+  async marks(pageId?: string): Promise<MomentMark[]> {
+    if (this.summary?.live) return (this.summary.marks ?? []).filter(m => !pageId || m.pageId === pageId)
+    return this.canRecord ? await this.query<MomentMark[]>('marks', pageId ? { pageId } : {}) : []
+  }
+
   load(record: PageRecord): Promise<Recording> { return Recording.load(record, this.topic, options => this.session.history!(options), this.session.content!) }
 
   /** Whether the others' copies may read at a site by themselves, with this hoster's account. */
   lend(site: string, open: boolean): void { this.host?.send({ t: 'lend', site, open }) }
 
+  /** Allows or revokes "Always allow here" for an origin. */
+  trustOrigin(origin: string, allow: boolean): void { this.host?.send({ t: 'trust', origin, allow }) }
+
+  /** Toggles live Host DOM Mirror mode (best for anti-bot sites & personalized feeds). */
+  setMirror(on: boolean, url?: string): void { this.host?.send({ t: 'mirror', on, ...(url ? { url } : {}) }) }
+
+  /** Toggles Data Saver image compression for large photos on the companion. */
+  setCompress(on: boolean): void { this.host?.send({ t: 'compress', on }) }
+
   decide(id: string, decision: ApprovalDecision): void { this.host?.send({ t: 'decide', id, decision }) }
 
-  /** Takes something off the page on every copy, or puts it back. Whoever may click may do this. */
-  hide(selector: string, label: string, off = true): void { if (this.mayAct()) this.send({ t: 'hide', selector, label, off }) }
-  pick(on: boolean): void { if (this.mayAct()) this.page?.sandbox.pick(on) }
+  /** Takes something off (or blurs it on) the page on every copy, or puts it back. Whoever may click may do this. */
+  hide(selector: string, label: string, off = true, mode: 'hide' | 'blur' = 'hide'): void { if (this.mayAct()) this.send({ t: 'hide', selector, label, off, ...(mode === 'blur' ? { mode } : {}) }) }
+  pick(on: boolean, mode: 'hide' | 'blur' = 'hide'): void { if (this.mayAct()) this.page?.sandbox.pick(on, mode) }
+
+  /** Pins the current page to the shared shortlist. */
+  pinCurrent(note = ''): Promise<boolean> {
+    const url = this.address || this.shown?.head.url
+    if (!url) return Promise.resolve(false)
+    const active = this.nav.tabs.find(t => t.active)
+    const title = active?.title || (() => { try { return new URL(url).hostname } catch { return url } })()
+    return this.write('pin', { id: newId(), url, title, note })
+  }
+  unpin(id: string): Promise<boolean> { return this.write('unpin', { id }) }
+  votePin(id: string): Promise<boolean> { return this.write('vote', { id }) }
+  bookmarkMoment(label: string): Promise<boolean> { return this.write('mark', { id: newId(), label }) }
+
+  /** Invites another participant to seamlessly take over hosting. */
+  handoffTo(device: string): void {
+    if (!this.isHost) return
+    const url = this.address || this.page?.head.url || ''
+    this.tellHere({ handoff: device, hu: url })
+  }
+
+  /** Broadcasts an ephemeral screen drawing stroke over WebRTC. */
+  sendStroke(stroke: { id: string; pts: number[]; done?: boolean }): void {
+    if (this.solo || this.preparing || !this.page) return
+    this.tellHere({ draw: stroke, page: this.page.head.id })
+  }
+
+  /** Broadcasts an ephemeral shared text highlight over WebRTC. */
+  shareHighlight(quote: string, at: Anchor | undefined, color: string): void {
+    if (this.solo || this.preparing || !this.page) return
+    this.page.sandbox.highlight(at ?? null, color)
+    this.tellHere({ hl: { quote, at: at ?? null, color }, page: this.page.head.id })
+  }
+
+  /** Reports this tab's stage size so guests can match the hoster's responsive breakpoint. */
+  reportViewport(w: number, h: number): void {
+    const width = Math.round(w)
+    const height = Math.round(h)
+    if (width < 100 || height < 100) return
+    if (this.ownViewport?.w === width && this.ownViewport?.h === height) return
+    this.ownViewport = { w: width, h: height }
+    if (this.isHost && this.host) this.tellHere({ vp: [width, height] })
+  }
+
+  setMuted(on: boolean): void {
+    this.muted = on
+    for (const p of [this.page, this.spare, this.solo]) p?.sandbox.setMuted(on)
+    this.on.onMode()
+  }
+
+  setSpotlight(on: boolean): void {
+    this.spotlight = on
+    for (const p of [this.page, this.spare, this.solo]) p?.sandbox.setSpotlight(on)
+    this.on.onMode()
+  }
+
+  unlockScroll(): void { this.shown?.sandbox.unlockScroll() }
+
+  get canBack(): boolean { return this.docNav.back || (this.solo ? this.soloNav.canBack : this.nav.canBack) }
+  get canForward(): boolean { return this.docNav.forward || (this.solo ? this.soloNav.canForward : this.nav.canForward) }
+
+  openTab(url?: string): void { if (!this.solo && this.mayAct()) this.send({ t: 'tab-open', ...(url ? { url } : {}) }) }
+  switchTab(tabId: string): void { if (!this.solo && this.mayAct()) this.send({ t: 'tab-switch', tabId }) }
+  closeTab(tabId: string): void { if (!this.solo && this.mayAct()) this.send({ t: 'tab-close', tabId }) }
 
   // ---- Whether the others see what the hoster sees ----
 
@@ -489,6 +608,18 @@ export class Room {
     const body = typeof got === 'boolean' ? null : got
     if (body) this.downloads.add({ head: { t: 'blob', hash, type: head.type, gz: false }, body })
     channel?.send(body ? { t: 'got', hash } : { t: 'need', hash, read: got })
+  }
+
+  /** Fetches a SHA-256-verified blob from a sibling peer in the room's WebRTC mesh, falling back to hoster. */
+  private async loadFromPeer(frame: Frame): Promise<void> {
+    const { channel } = this
+    const { head } = frame
+    const hash = String(head.hash)
+    const from = String(head.from ?? '')
+    this.downloads.expect(hash)
+    const got = from ? await this.mesh.fetchFromPeer(from, hash) : null
+    if (got) this.downloads.add(got)
+    channel?.send(got ? { t: 'got', hash } : { t: 'need', hash, read: false })
   }
   private allow(sandbox: Sandbox): void { sandbox.allow(this.mayAct(), Boolean(this.host), Boolean(this.host) && this.refuses) }
   /** What lies over the page, as someone would see it who comes now. */
@@ -551,8 +682,40 @@ export class Room {
     switch (head.t) {
       case 'blob': return this.downloads.add(frame)
       case 'offer': return this.host ? undefined : void this.loadPublic(frame)
+      case 'peer-blob': return this.host ? undefined : void this.loadFromPeer(frame)
       case 'drop': return this.downloads.drop(head.hashes as string[])
+      case 'mirror-state':
+        this.mirror = Boolean(head.on)
+        return this.on.onMode()
+      case 'mirror-frame': {
+        this.mirror = true
+        const pageHead = head.page as PageHead
+        const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
+        if (head.viewport && typeof head.viewport === 'object') {
+          const vp = head.viewport as { w?: number; h?: number }
+          if (vp.w && vp.h) this.hostViewport = { w: Number(vp.w), h: Number(vp.h) }
+        }
+        return this.show(pageHead, html, false, true)
+      }
+      case 'mirror-patch': {
+        if (!this.page?.sandbox.mirror) {
+          const pageHead = head.page as PageHead
+          const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
+          return this.show(pageHead, html, false, true)
+        }
+        const pageHead = head.page as PageHead
+        const html = new TextDecoder().decode(await unpack(body, Boolean(head.gz)))
+        this.page.head = pageHead
+        this.page.html = html
+        if (head.viewport && typeof head.viewport === 'object') {
+          const vp = head.viewport as { w?: number; h?: number }
+          if (vp.w && vp.h) this.hostViewport = { w: Number(vp.w), h: Number(vp.h) }
+        }
+        this.on.onMoved({ url: pageHead.url, title: String(head.title ?? '') })
+        return this.page.sandbox.patchMirror(pageHead, html)
+      }
       case 'page':
+        this.mirror = false
         if (!head.alone) {
           this.preparing = Boolean(head.preparing)
           this.recorder?.open(head.page as PageHead, body, Boolean(head.gz), this.preparing)
@@ -570,6 +733,18 @@ export class Room {
         this.on.onSpots([])
         return this.on.onMode()
       case 'opening': return this.solo ? undefined : this.on.onOpening(String(head.url))
+      case 'open-failed': return Boolean(head.alone) === Boolean(this.solo) ? this.on.onOpenFailed?.() : undefined
+      case 'away': return Boolean(head.alone) === Boolean(this.solo) ? this.on.onAway(String(head.url)) : undefined
+      case 'nav':
+        this.nav = head.nav as NavState
+        this.on.onNav?.(this.nav)
+        return this.on.onMode()
+      case 'solo-nav':
+        this.soloNav = { canBack: Boolean(head.canBack), canForward: Boolean(head.canForward) }
+        return this.on.onMode()
+      case 'trusted':
+        this.trustedOrigins = Array.isArray(head.origins) ? head.origins.map(String) : []
+        return this.on.onTrusted?.(this.trustedOrigins)
       case 'refuse':
         if (!this.host) return
         this.refuses = Boolean(head.on)
@@ -579,10 +754,16 @@ export class Room {
         if (!this.host) return
         this.direct = Boolean(head.on)
         return this.on.onMode()
+      case 'compress':
+        if (!this.host) return
+        this.compress = Boolean(head.on)
+        return this.on.onMode()
       case 'personal': return this.on.onPersonal(this.personal = head.sites as PersonalSite[])
       case 'now': return this.host ? undefined : this.unlogged.hearNow(head)
       case 'did': return this.answers.get(String(head.id))?.(head.code === null ? null : String(head.code))
-      case 'held': return this.on.onNotice(`Parts of the page stay empty for others, because you are signed in at ${head.host}. Under “People” you can let their pages load from there.`)
+      case 'held':
+        if (this.on.onHeld) return this.on.onHeld(String(head.host))
+        return this.on.onNotice(`Parts of the page stay empty for others, because you are signed in at ${head.host}. Under “People” you can let their pages load from there.`)
       case 'poke': return void this.session.sync?.().then(() => this.refresh()).catch(() => {})
       case 'draft': return this.draft(head)
       case 'here': return this.meet(head)
@@ -626,13 +807,15 @@ export class Room {
   }
 
   private beat(): void {
-    this.tellHere({})
+    this.tellHere({ f: this.following, ...(this.isHost && this.ownViewport ? { vp: [this.ownViewport.w, this.ownViewport.h] } : {}) })
     for (const [device, at] of this.heard) if (Date.now() - at > GONE_MS) this.meet({ t: 'here', by: device, gone: true })
   }
 
   private nobodyHere(): void {
     this.heard.clear()
     this.addresses.clear()
+    this.followMap.clear()
+    this.filePickerBy = null
     this.on.onSpots([])
     this.on.onPresence()
   }
@@ -643,15 +826,38 @@ export class Room {
     if (head.gone) {
       this.heard.delete(by)
       this.addresses.delete(by)
+      this.followMap.delete(by)
+      if (this.filePickerBy === by) this.filePickerBy = null
       this.page?.sandbox.point(by, null)
       if (this.following === by) this.following = null
       return this.on.onPresence()
     }
     const known = this.heard.has(by)
     this.heard.set(by, Date.now())
+    if ('f' in head) {
+      const next = typeof head.f === 'string' ? head.f : null
+      if (this.followMap.get(by) !== next) {
+        this.followMap.set(by, next)
+        this.on.onPresence()
+      }
+    }
+    if (Array.isArray(head.vp) && by === this.summary?.host) {
+      const [w, h] = head.vp.map(Number)
+      if (w >= 100 && h >= 100 && (this.hostViewport?.w !== w || this.hostViewport?.h !== h)) {
+        this.hostViewport = { w, h }
+        this.on.onMode()
+      }
+    }
+    if ('pf' in head && by === this.summary?.host) {
+      this.filePickerBy = head.pf ? by : null
+      this.on.onMode()
+    }
+    if (head.handoff === this.session.publicKeyHex && by === this.summary?.host) {
+      this.on.onHandoff?.(by, String(head.hu ?? ''))
+    }
     if (!known) this.on.onPresence()
     if (head.hi) {
-      this.tellHere({})
+      this.tellHere({ f: this.following, ...(this.isHost && this.ownViewport ? { vp: [this.ownViewport.w, this.ownViewport.h] } : {}) })
       this.tellAddress()
     }
     if (head.hand && this.host) this.on.onHand(by)
@@ -661,13 +867,23 @@ export class Room {
     }
     if (head.want === this.session.publicKeyHex && !this.solo) this.page?.sandbox.where()
     if (!this.page || head.page !== this.page.head.id) return
+    if (head.draw && !this.solo) {
+      this.on.onDraw?.(by, head.draw as { id: string; pts: number[]; done?: boolean })
+    }
+    if (head.hl && !this.solo) {
+      const hl = head.hl as { quote?: string; at?: Anchor | null; color?: string }
+      if (hl.quote) {
+        this.page.sandbox.highlight(hl.at ?? null, String(hl.color || '#0f5c6e'))
+        this.on.onHighlight?.(by, String(hl.quote))
+      }
+    }
     if (typeof head.u === 'string') {
       this.addresses.set(by, head.u)
       this.level()
     }
     if (head.p !== undefined) {
       this.page.sandbox.point(by, head.p as Pointer | null)
-      if (head.down && !this.solo) this.on.onTap(by)
+      if (head.down && !this.solo) this.on.onTap(by, Boolean(head.ping))
     }
     if (head.v && this.following === by) this.page.sandbox.look(head.v as View, head.frame as number[] | undefined)
   }
@@ -686,7 +902,7 @@ export class Room {
   /** Scrolls along with someone until this person scrolls by themselves; null stops it. */
   follow(device: string | null): void {
     this.following = device
-    if (device) this.tellHere({ want: device })
+    this.tellHere({ f: device, ...(device ? { want: device } : {}) })
     this.on.onPresence()
   }
 
@@ -747,11 +963,11 @@ export class Room {
   /** The copy this person looks at. */
   get shown(): Page | null { return this.solo ?? this.page }
 
-  private show(head: PageHead, html: string, alone: boolean): void {
+  private show(head: PageHead, html: string, alone: boolean, mirror = false): void {
     if (alone) {
       if (!this.solo) return
       this.solo.sandbox.remove()
-      this.solo = this.make(head, html)
+      this.solo = this.make(head, html, false)
       this.solo.sandbox.allow(true, Boolean(this.host))
       return this.on.onPage(this.solo.sandbox)
     }
@@ -765,7 +981,7 @@ export class Room {
     this.matches.clear()
     this.address = ''
     this.held = this.held.filter(op => op.pageId === head.id)
-    this.page = this.make(head, html)
+    this.page = this.make(head, html, mirror)
     if (this.solo) this.on.onNotice(`The others went to ${new URL(head.url).host}. Turn off “Just me” to join them.`)
     this.page.sandbox.show(!this.solo)
     this.on.onSpots([])
@@ -779,7 +995,7 @@ export class Room {
     // Where the person followed is by now, once there is a page to scroll.
     void sandbox.sync().then(() => { if (sandbox === this.page?.sandbox && this.following) this.tellHere({ want: this.following }) })
     if (this.preparing) return this.on.onMode()
-    if (!this.host) {
+    if (!this.host && !mirror) {
       void this.settle(sandbox)
       void this.report(sandbox, false)
     }
@@ -884,7 +1100,7 @@ export class Room {
     }, Math.max(SETTLE_MS, this.rested - Date.now()))
   }
 
-  private make(head: PageHead, html: string): Page {
+  private make(head: PageHead, html: string, mirror = false): Page {
     const alone = (): boolean => page === this.solo
     const send = (h: Head, body?: Uint8Array): void => {
       // Pages open with what the hoster's copy stored.
@@ -896,26 +1112,33 @@ export class Room {
       } else if (h.t !== 'cookie' && h.t !== 'storage') this.send({ ...h, alone: true }, body)
     }
     const sandbox: Sandbox = new Sandbox(head, html, this.downloads, { send }, {
-      onOp: op => { if (!alone()) this.act(op) },
-      onDraft: op => { if (!alone() && !this.preparing) this.typing(op) },
+      onOp: op => { if (!alone() && !mirror) this.act(op) },
+      onDraft: op => { if (!alone() && !this.preparing && !mirror) this.typing(op) },
       onOpen: (to, body) => {
         if (alone()) return body || (to.method ?? 'GET') !== 'GET' ? this.on.onNotice('Nothing was submitted: “Just me” is on.') : this.send({ t: 'open', url: to.url, alone: true })
         if (sandbox !== this.page?.sandbox) return
         // Every copy's own timers and redirects fire; the hoster's copy speaks for all.
         if (to.auto ? !this.host : !this.mayAct()) return
-        this.send({ t: 'open', url: to.url, method: to.method, type: to.type, op: to.op }, body)
+        this.send({ t: 'open', url: to.url, method: to.method, type: to.type, op: to.op, ...(to.newTab ? { newTab: true } : {}) }, body)
       },
       onMoved: at => {
-        if (sandbox === this.page?.sandbox && at.url !== this.address) {
-          this.address = at.url
-          this.tellAddress()
-          this.level()
+        if (sandbox === this.page?.sandbox) {
+          if (at.url !== this.address) {
+            this.address = at.url
+            this.tellAddress()
+            this.level()
+          }
+          if (this.host && at.title) this.host.send({ t: 'tab-title', pageId: head.id, title: at.title })
         }
-        if (sandbox === this.shown?.sandbox) this.on.onMoved(at)
+        if (sandbox === this.shown?.sandbox) {
+          this.docNav = { back: Boolean(at.back), forward: Boolean(at.forward) }
+          this.on.onMoved(at)
+          this.on.onMode()
+        }
       },
-      onDisorder: () => { if (!alone() && !this.preparing) this.straighten(sandbox) },
+      onDisorder: () => { if (!alone() && !this.preparing && !mirror) this.straighten(sandbox) },
       onMissed: () => {
-        if (sandbox !== this.page?.sandbox || this.behind || this.preparing) return
+        if (sandbox !== this.page?.sandbox || this.behind || this.preparing || mirror) return
         this.behind = true
         this.on.onMode()
       },
@@ -932,9 +1155,18 @@ export class Room {
       onLook: look => { if (this.mayAct() && sandbox === this.shown?.sandbox) this.on.onLook?.(look) },
       onPicking: box => { if (sandbox === this.page?.sandbox) this.on.onPicking(box) },
       onRefused: label => { if (sandbox === this.page?.sandbox) this.on.onRefused(label) },
-      onPicked: ({ selector, label }) => { if (sandbox === this.page?.sandbox && !this.solo) this.hide(selector, label) },
-    })
+      onPicked: ({ selector, label, mode }) => { if (sandbox === this.page?.sandbox && !this.solo) this.hide(selector, label, true, mode) },
+      onSelected: sel => { if (sandbox === this.page?.sandbox && !this.solo) this.on.onSelected?.(sel) },
+      onFilePicking: on => {
+        if (this.isHost && sandbox === this.page?.sandbox) this.tellHere({ pf: on })
+      },
+      onMirrorInput: input => {
+        if (mirror && !alone() && this.mayAct()) this.send({ t: 'mirror-input', input })
+      },
+    }, false, mirror)
     this.allow(sandbox)
+    if (this.muted) sandbox.setMuted(true)
+    if (this.spotlight) sandbox.setSpotlight(true)
     const page: Page = { sandbox, head, html, seq: 0 }
     return page
   }
@@ -945,6 +1177,9 @@ export class Room {
     this.behind = false
     this.preparing = false
     this.following = null
+    this.nav = { tabs: [], canBack: false, canForward: false }
+    this.soloNav = { canBack: false, canForward: false }
+    this.docNav = { back: false, forward: false }
     this.on.onMode()
   }
 
@@ -967,9 +1202,14 @@ export class Room {
   reload(): void { if (this.shown) this.open(this.solo ? this.solo.head.url : this.preparing ? this.address || this.page!.head.url : this.summary?.page?.url ?? this.page!.head.url) }
   travel(by: number): void {
     if (!this.shown) return
-    const op: PageOp = { opId: newId(), pageId: this.shown.head.id, kind: 'back', text: String(by) }
-    if (this.solo || this.preparing) this.shown.sandbox.perform([op])
-    else this.act(op)
+    const inDoc = by < 0 ? this.docNav.back : this.docNav.forward
+    if (inDoc) {
+      const op: PageOp = { opId: newId(), pageId: this.shown.head.id, kind: 'back', text: String(by) }
+      if (this.solo || this.preparing) this.shown.sandbox.perform([op])
+      else this.act(op)
+      return
+    }
+    this.send({ t: 'travel', by, ...(this.solo ? { alone: true } : {}) })
   }
 
   // ---- Letters before the pause: straight over the links, never in the log ----
@@ -1014,6 +1254,7 @@ export class Room {
     this.off()
     if (this.timer) clearTimeout(this.timer)
     if (this.turning) clearTimeout(this.turning)
+    this.mesh.close()
     this.channel?.close()
     this.stopHosting()
     this.unlogged.close()

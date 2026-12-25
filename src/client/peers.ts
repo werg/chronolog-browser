@@ -34,15 +34,29 @@ export interface PeerStream {
 const FULL_BYTES = 1024 * 1024
 /** What a tab may ask while its answers wait: past this, it is cut off. */
 const MAX_WAITING_BYTES = 256 * 1024 * 1024
-const BULK = new Set(['blob', 'offer', 'drop', 'page', 'reply', 'part'])
+const BULK = new Set(['blob', 'offer', 'peer-blob', 'drop', 'page', 'mirror-frame', 'mirror-patch', 'reply', 'part'])
+const CRITICAL = new Set(['page', 'mirror-frame', 'mirror-patch', 'reply', 'drop'])
+const LARGE_BLOB_BYTES = 120_000
 
-/** Both streams to one tab, as one ordered-per-stream frame channel. */
+/** 0 = critical (page/API/CSS/JS), 1 = normal (small blobs/offers), 2 = background (large media/photos). */
+export function priorityOf(head: Head, bodyLength: number): 0 | 1 | 2 {
+  if (CRITICAL.has(head.t)) return 0
+  if (head.t === 'part') return 2
+  if (head.t === 'blob') {
+    const type = String(head.type ?? '')
+    if (/javascript|css|font/i.test(type)) return 0
+    return bodyLength >= LARGE_BLOB_BYTES ? 2 : 1
+  }
+  return 1
+}
+
+/** Both streams to one tab, as one ordered-per-stream frame channel with priority scheduling on bulk. */
 export class PeerChannel {
   sentBytes = 0
   receivedBytes = 0
   onclose: (() => void) | null = null
   private readonly streams = new Map<string, PeerStream>()
-  private readonly queues = new Map<string, { frames: Uint8Array[]; bytes: number; busy: boolean }>()
+  private readonly queues = new Map<string, { buckets: [Uint8Array[], Uint8Array[], Uint8Array[]]; bytes: number; busy: boolean }>()
   private closed = false
 
   constructor(readonly device: string, readonly session: string | null, private readonly onFrame: (frame: Frame) => void) {}
@@ -63,16 +77,25 @@ export class PeerChannel {
 
   get open(): boolean { return !this.closed && this.streams.size === 2 }
 
-  send(head: Head, body?: Uint8Array): void { this.sendRaw(BULK.has(head.t) || (body?.length ?? 0) > 16_000 ? BULK_STREAM : LIVE_STREAM, encodeFrame(head, body)) }
+  send(head: Head, body?: Uint8Array): void {
+    const isBulk = BULK.has(head.t) || (body?.length ?? 0) > 16_000
+    const prio = isBulk ? priorityOf(head, body?.length ?? 0) : 0
+    this.sendRaw(isBulk ? BULK_STREAM : LIVE_STREAM, encodeFrame(head, body), prio)
+  }
 
-  private sendRaw(label: string, frame: Uint8Array): void {
+  private sendRaw(label: string, frame: Uint8Array, prio: 0 | 1 | 2): void {
     if (this.closed) return
     let q = this.queues.get(label)
-    if (!q) this.queues.set(label, q = { frames: [], bytes: 0, busy: false })
-    q.frames.push(frame)
+    if (!q) this.queues.set(label, q = { buckets: [[], [], []], bytes: 0, busy: false })
+    q.buckets[prio].push(frame)
     q.bytes += frame.length
     if (q.bytes > MAX_WAITING_BYTES) return this.close()
     void this.pump(label)
+  }
+
+  private nextFrame(buckets: [Uint8Array[], Uint8Array[], Uint8Array[]]): Uint8Array | undefined {
+    for (const bucket of buckets) if (bucket.length) return bucket.shift()
+    return undefined
   }
 
   private async pump(label: string): Promise<void> {
@@ -82,8 +105,7 @@ export class PeerChannel {
     q.busy = true
     try {
       while (stream.readyState === 'connecting' && !this.closed) await new Promise(r => setTimeout(r, 10))
-      while (q.frames.length && !this.closed) {
-        const frame = q.frames.shift()!
+      for (let frame = this.nextFrame(q.buckets); frame && !this.closed; frame = this.nextFrame(q.buckets)) {
         for (const packet of packets(frame)) {
           while (stream.bufferedAmount > FULL_BYTES && !this.closed) await new Promise(r => setTimeout(r, 5))
           stream.send(packet)

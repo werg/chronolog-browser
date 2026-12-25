@@ -1,5 +1,5 @@
-// Compiles the companion (dist/src, dist/bin) and bundles the embeddable view into dist/client/viewer.js:
-// one file without imports, so it fits any app.
+// Compiles the companion (dist/src), bundles the embeddable view into dist/client/viewer.js,
+// and bundles the self-contained companion module into dist/companion/companion.mjs (for `tendril share`).
 import { spawn } from 'node:child_process'
 import { build } from 'esbuild'
 import { rm } from 'node:fs/promises'
@@ -41,11 +41,45 @@ const tsc = config => new Promise((ok, no) => {
     .on('exit', code => (code ? no(new Error(`${config} does not compile`)) : ok()))
 })
 
+/** Bundles the rewrite worker as a single CJS script string so `new Worker(code, { eval: true })` works inside `tendril` and SEA binaries. */
+async function buildWorkerCode() {
+  const { outputFiles } = await build({
+    absWorkingDir: root,
+    entryPoints: ['src/rewriter/rewrite-worker.ts'],
+    bundle: true,
+    format: 'cjs',
+    platform: 'node',
+    target: 'node22',
+    minify: true,
+    write: false,
+    external: ['./unminify.js', '@vitamin-browser/js-ast'],
+    logLevel: 'warning',
+  })
+  return outputFiles[0].text
+}
+
 await rm(join(root, 'dist'), { recursive: true, force: true })
+const workerCode = await buildWorkerCode()
 await Promise.all([
-  tsc('tsconfig.json'), tsc('tsconfig.browser.json'),
+  tsc('tsconfig.json'),
+  tsc('tsconfig.browser.json'),
   build({
     absWorkingDir: root, entryPoints: { viewer: 'src/client/embed.ts' }, outdir: 'dist/client', bundle: true, format: 'esm', platform: 'browser',
     target: 'es2022', loader: { '.css': 'text' }, minify: true, plugins: [runtimePlugin, reducerPlugin], tsconfig: 'tsconfig.browser.json', logLevel: 'warning',
+  }),
+  build({
+    absWorkingDir: root,
+    entryPoints: { companion: 'src/companion/share.ts' },
+    outdir: 'dist/companion',
+    outExtension: { '.js': '.mjs' },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    minify: false,
+    external: ['playwright', '@playwright/test', 'bufferutil', 'utf-8-validate', '@vitamin-browser/js-ast', '../rewriter/unminify.js'],
+    define: { __CB_WORKER_CODE__: JSON.stringify(workerCode) },
+    banner: { js: "import { createRequire as __cbRequire } from 'node:module'; const require = __cbRequire(import.meta.url);" },
+    logLevel: 'warning',
   }),
 ])

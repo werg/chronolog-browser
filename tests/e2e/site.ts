@@ -83,6 +83,7 @@ export async function startSite(): Promise<TestSite> {
       if (path === '/more.css') return send('text/css', '#next { background: url(pic.svg) }')
       if (path === '/pic.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>')
       if (path === '/lazy.js') return send('text/javascript', "import { word } from './word.js'; export const say = () => word + ' ' + new URL(import.meta.url).pathname")
+      if (path === '/away') return void res.writeHead(429, { 'content-type': 'text/html' }).end('<title>Bot or Not?</title><script>0</script><p>Show us your human side')
       if (path === '/word.js') return send('text/javascript', "export const word = 'lazy'")
       if (path === '/worker.js') return send('text/javascript', 'onmessage = e => postMessage(e.data * 2 + 2 + location.pathname)')
       if (path === '/dyn') return send('text/html', page('Dyn', `<span id="self"></span><span id="added"></span><script src="/dyn-self.js" project="p1"></script>
@@ -216,6 +217,15 @@ for (let i = 0; i < 3000; i++) { const el = document.createElement('p'); el.hidd
 document.getElementById('where').textContent = window.location.pathname
 window.globalThis = window
 let z = 0; document.querySelector('canvas').parentElement.addEventListener('wheel', e => { e.preventDefault(); z += e.deltaY; document.getElementById('zoom').textContent = String(z) }, { passive: false })</script>`))
+      // A chunk the site asks for and does not have. The copy has to stay usable.
+      if (path === '/gap') return send('text/html', page('Gap', `<h1>Listings</h1><p id="miss">waiting</p><button id="alive">0</button>
+<script>
+  const s = document.createElement('script')
+  s.src = '/no-such-chunk.js'
+  s.onerror = () => { document.getElementById('miss').textContent = 'missed' }
+  document.head.append(s)
+  document.getElementById('alive').onclick = e => { e.target.textContent = String(+e.target.textContent + 1) }
+</script>`))
       if (path === '/map') return send('text/html', page('Map', `<canvas id="map" width="800" height="400" style="background:#cde"></canvas><p id="zoom">0</p><div style="height:2000px"></div>
 <script>let z = 0; document.getElementById('map').addEventListener('wheel', e => { e.preventDefault(); z += e.deltaY; document.getElementById('zoom').textContent = String(z) }, { passive: false })</script>`))
       if (path === '/leftover') return send('text/html', page('Leftover', `

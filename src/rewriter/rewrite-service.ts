@@ -4,6 +4,9 @@ import { Worker } from 'node:worker_threads'
 import { fallbackRewrite, type RewriteJsOptions, type RewriteJsResult } from './js-rewriter.js'
 import { relaxWallFlags } from './ux.js'
 
+/** Replaced with bundled worker source in single-file companion bundles (such as `tendril`). */
+declare const __CB_WORKER_CODE__: string | undefined
+
 /** Parsing takes about 75 times a script's size in memory. Larger ones are only searched for the page's address. Apps of 10 MB exist. */
 export const MAX_REWRITE_CHARS = 30_000_000
 
@@ -34,7 +37,10 @@ export class RewriteService {
   }
 
   private start(): void {
-    const worker = new Worker(new URL('./rewrite-worker.js', import.meta.url), { resourceLimits: { stackSizeMb: 32, maxOldGenerationSizeMb: 4096 } })
+    const inline = typeof __CB_WORKER_CODE__ === 'string' && __CB_WORKER_CODE__.length > 0
+    const worker = inline
+      ? new Worker(__CB_WORKER_CODE__, { eval: true, resourceLimits: { stackSizeMb: 32, maxOldGenerationSizeMb: 4096 } })
+      : new Worker(new URL('./rewrite-worker.js', import.meta.url), { resourceLimits: { stackSizeMb: 32, maxOldGenerationSizeMb: 4096 } })
     const lane = { worker, jobs: new Map<number, Waiting>() }
     this.workers.push(lane)
     worker.unref()

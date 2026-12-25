@@ -16,7 +16,10 @@ let unminifyJs: ((code: string) => string) | null = null
 
 /** Loaded only for the readable path, so the fast path never pulls Babel into the worker. */
 function readable(code: string): string {
-  if (!unminifyJs) unminifyJs = (createRequire(import.meta.url)('./unminify.js') as { unminifyJs(code: string): string }).unminifyJs
+  if (!unminifyJs) {
+    const req = typeof require === 'function' ? require : createRequire(import.meta.url)
+    unminifyJs = (req('./unminify.js') as { unminifyJs(code: string): string }).unminifyJs
+  }
   return unminifyJs(code)
 }
 

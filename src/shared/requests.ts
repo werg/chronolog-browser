@@ -7,15 +7,21 @@ import type { Head } from './wire.js'
 export function changesSomething({ method, body }: { method: string; body: Uint8Array | null }): boolean {
   if (/^(?:GET|HEAD|OPTIONS)$/i.test(method)) return false
   if (!body?.length || body.length > 1_000_000) return true
+  const raw = new TextDecoder().decode(body)
+  const isQueryText = (text: unknown): boolean => typeof text === 'string' && /^\s*(?:query\b|\{|fragment\b)/.test(text) && !/\bmutation\b/.test(text)
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
+    const parsed = JSON.parse(raw) as unknown
     const all = Array.isArray(parsed) ? parsed : [parsed]
-    const isQuery = (q: unknown): boolean => {
-      const text = (q as { query?: unknown } | null)?.query
-      return typeof text === 'string' && /^\s*(?:query\b|\{|fragment\b)/.test(text) && !/\bmutation\b/.test(text)
-    }
-    return !(all.length && all.every(isQuery))
+    return !(all.length && all.every(q => isQueryText((q as { query?: unknown } | null)?.query)))
   } catch {
+    // Some social/travel sites send GraphQL queries as application/x-www-form-urlencoded.
+    if (raw.includes('query=') && !raw.includes('mutation')) {
+      try {
+        const params = new URLSearchParams(raw)
+        const q = params.get('query')
+        if (q && isQueryText(q)) return false
+      } catch { /* treat as write */ }
+    }
     return true
   }
 }
@@ -63,8 +69,20 @@ export function nearest(sent: string, others: string[]): number {
 export interface Asked { text: string; view: number[] }
 
 const NUMBER = /\d+(?:\.\d+)?/g
-/** Whether two copies ask for the same, and only the size of their windows or the moment differs, which many sites put into the address. */
+/** Recognizes URLs that differ only by responsive image size or pixel density (e.g. 1x vs 2x Retina thumbnails). */
+const IMG_VARIANT_RE = /([?&](?:w|h|width|height|dpr|scale|s|size|quality|q)=)\d+(?:\.\d+)?|(=[whs]\d+(?:-[whs]\d+)*(?:-[a-z0-9]+)*)(?=$|[?#&/])|(\/(?:w|h|dpr)_\d+(?:\.\d+)?(?:,(?:w|h|dpr|c|f|q)_[^/,]+)*\/)/gi
+
+/** Whether two image/asset URLs point to the same logical image at different DPR or display widths. */
+export function sameImageVariant(a: string, b: string): boolean {
+  if (a === b) return true
+  const norm = (u: string): string => u.replace(IMG_VARIANT_RE, (_, p1, p2, p3) => (p1 ? `${p1}#` : p2 ? '=# ' : p3 ? '/#/' : '#'))
+  const na = norm(a)
+  return na !== a && na === norm(b)
+}
+
+/** Whether two copies ask for the same, and only the size of their windows, DPR, or the moment differs, which many sites put into the address. */
 export function sameButWindow(a: Asked, b: Asked): boolean {
+  if (sameImageVariant(a.text, b.text)) return true
   if (a.text.replace(NUMBER, '#') !== b.text.replace(NUMBER, '#')) return false
   const [one, two] = [a, b].map(q => q.text.match(NUMBER) ?? [])
   const sizes = a.view.map((size, i) => [size, b.view[i]])

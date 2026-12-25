@@ -32,6 +32,21 @@ export function shareCommand(command: string, typed: string, signIn: SignIn): st
   return `${made} --allow-creds ${quoted([url.origin, twin].filter(Boolean).map(o => `${o}=${signIn}`).join(','))} --profile`
 }
 
+/** Builds a `tendril://share?...` 1-click launch URI for the browser view. */
+export function shareUri(typed: string, signIn: SignIn, port = 4174): string | null {
+  const address = toAddress(typed, '')
+  if (!URL.canParse(address)) return null
+  const url = new URL(address)
+  if (!/^https?:$/.test(url.protocol)) return null
+  const params = new URLSearchParams({ url: url.href })
+  if (signIn !== 'none') {
+    params.set('creds', signIn)
+    params.set('profile', '1')
+  }
+  if (port !== 4174 && Number.isInteger(port) && port >= 1024 && port <= 65535) params.set('port', String(port))
+  return `tendril://share?${params.toString()}`
+}
+
 /**
  * Whether two copies of a page that took on these addresses show something else. Maps write their
  * middle into it, and that differs a little between windows of different sizes.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { questionOf, nearest, sameButWindow } from '../../src/shared/requests.js'
+import { changesSomething, questionOf, nearest, sameButWindow, sameImageVariant } from '../../src/shared/requests.js'
 import { alike } from '../../src/shared/alike.js'
 
 const key = (url: string, body: unknown): string => questionOf({ t: 'fetch', url, method: 'POST' }, new TextEncoder().encode(JSON.stringify(body))).key
@@ -41,4 +41,21 @@ test('the same question from a window of another size', () => {
   assert.ok(!same('/near?at=38.7214', '/near?at=38.7502'), 'another place')
   assert.ok(!same('/ads?w=1200&h=617&for=ada', '/ads?w=1200&h=623&for=bob'))
   assert.ok(!same('/feed?before=1798037799329', '/feed?before=1798030000000'), 'an older part of a feed')
+})
+
+test('responsive image and DPR variants match across 1x and Retina screens', () => {
+  assert.equal(sameImageVariant('https://lh3.googleusercontent.com/p/abc=w400-h400-no', 'https://lh3.googleusercontent.com/p/abc=w800-h800-no'), true)
+  assert.equal(sameImageVariant('https://cdn.example/photo.jpg?w=640&dpr=1', 'https://cdn.example/photo.jpg?w=1280&dpr=2'), true)
+  assert.equal(sameImageVariant('https://cdn.example/photo-a.jpg?w=640', 'https://cdn.example/photo-b.jpg?w=1280'), false)
+  assert.equal(sameButWindow(
+    { text: 'https://lh3.googleusercontent.com/p/abc=s400', view: [1200, 800] },
+    { text: 'https://lh3.googleusercontent.com/p/abc=s800', view: [1440, 900] },
+  ), true)
+})
+
+test('form-encoded GraphQL queries are reads while mutations still require approval', () => {
+  const enc = (s: string) => new TextEncoder().encode(s)
+  assert.equal(changesSomething({ method: 'POST', body: enc('query=query+Feed+%7B+posts+%7B+id+%7D+%7D') }), false)
+  assert.equal(changesSomething({ method: 'POST', body: enc('query=mutation+Like+%7B+like+%7D') }), true)
+  assert.equal(changesSomething({ method: 'POST', body: enc('action=delete&id=42') }), true)
 })

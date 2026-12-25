@@ -1,16 +1,50 @@
 // SPDX-License-Identifier: MIT
 // The real browser that loads the shared site, driven with Playwright: Chrome, Chromium, Firefox or
-// WebKit. Documents are real navigations. Everything else is asked for from an empty tab at the
-// address of the site itself, so identity, cookies and cross-origin rules are the browser's own.
+// WebKit. Documents are real navigations: the page runs, loads what it needs, and the settled DOM is
+// what the copies get. Other requests still go out from a tab at the site's address, so identity,
+// cookies and cross-origin rules stay the browser's own.
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { chromium, firefox, webkit, type Browser, type BrowserContext, type LaunchOptions, type Page, type Request, type Response, type Route } from 'playwright'
+import { join, resolve } from 'node:path'
+import type { Browser, BrowserContext, BrowserType, Frame, LaunchOptions, Page, Request, Response, Route } from 'playwright'
 import type { BrowserCookie } from '../types.js'
+import { refuses } from '../shared/consent.js'
 import { discoverCdpEndpoints } from './cdp-discovery.js'
+import type { Heard, Hook, Source } from './filters.js'
 import { guardProxy, type Failure, type GuardProxy } from './guard-proxy.js'
 import { isPublicAddress, type NetworkGuard } from './net-guard.js'
+
+export interface PlaywrightLike {
+  chromium: BrowserType
+  firefox?: BrowserType
+  webkit?: BrowserType
+}
+
+/** Resolves Playwright dynamically from an explicit path, current working directory, or installed modules. */
+export function loadPlaywright(explicitPath?: string | null, cwd = process.cwd()): PlaywrightLike {
+  const fromCwd = createRequire(join(cwd, 'chronolog-browser-loader.cjs'))
+  if (explicitPath) {
+    const loaded = fromCwd(resolve(cwd, explicitPath)) as PlaywrightLike | undefined
+    if (!loaded?.chromium) throw new Error('--playwright-path must export chromium')
+    return loaded
+  }
+  const bases = [join(cwd, 'chronolog-browser-loader.cjs')]
+  try { bases.push(import.meta.url) } catch { /* bundled without file URL */ }
+  for (const base of bases) {
+    let req: NodeRequire
+    try { req = createRequire(base) } catch { continue }
+    for (const name of ['playwright', '@playwright/test']) {
+      try {
+        const loaded = req(name) as PlaywrightLike | undefined
+        if (loaded?.chromium) return loaded
+      } catch { /* try next */ }
+    }
+  }
+  throw new Error('Playwright is not installed here. Install `playwright` (or pass --playwright-path) to share a browser.')
+}
 
 export const BROWSERS = ['chrome', 'chromium', 'firefox', 'safari'] as const
 export type BrowserName = (typeof BROWSERS)[number]
@@ -25,12 +59,20 @@ export interface SiteBrowserOptions {
   guard: NetworkGuard
   /** Without a name: the first one that is installed. */
   name?: BrowserName | null
-  /** Without a window. Some sites turn such browsers away. */
+  /** Without a window. Some sites turn such browsers away. Headed is the default whenever a display exists. */
   headless?: boolean
   /** Folder of the profile with the hoster's sign-ins, or `own` for one kept here for each browser. */
   profile?: string | null
   /** A running Chrome with the hoster's sign-ins: the address of its remote debugging, or `auto`. */
   cdp?: string | null
+  /** Explicit Playwright module (e.g. loaded by `tendril`). */
+  playwright?: PlaywrightLike | null
+  /** Explicit path to a Playwright module (`--playwright-path`). */
+  playwrightPath?: string | null
+  /** Whether this address should not load, for cookie notices, annoyances and the like. */
+  block?: (url: string, from: string, kind: string) => boolean
+  /** Cosmetic rules for this page, as a stylesheet. */
+  hide?: (url: string) => string
 }
 
 export interface Ask {
@@ -54,7 +96,153 @@ export interface Got {
   opaque?: boolean
   /** The site lets the pages of every other site read this. Scripts are not told, so it is not among the headers. */
   forAll?: boolean
+  /** The site showed its check, or nothing, in place of the page. */
+  turnedAway?: boolean
   stream?: AsyncIterable<Uint8Array>
+  /** The DOM after the page ran, which is what the hoster is looking at. */
+  html?: string
+  /** Files the page loaded in order to become that DOM. */
+  sources?: Source[]
+  /** Answers the page got for its own requests. */
+  heard?: Heard[]
+  /** Settled DOM of embedded pages the hoster is looking at. */
+  frames?: FrameShot[]
+  /** Listeners, timers and DOM changes, with the scripts that made them. */
+  hooks?: Hook[]
+}
+
+export interface FrameShot {
+  url: string
+  html: string
+  hooks?: Hook[]
+}
+
+export interface MirrorSnapshot {
+  url: string
+  title: string
+  html: string
+  viewport: { w: number; h: number }
+  hash: string
+}
+
+export interface MirrorInput {
+  kind: 'click' | 'dblclick' | 'contextmenu' | 'key' | 'type' | 'wheel' | 'scroll' | 'navigate' | 'back' | 'forward'
+  x?: number
+  y?: number
+  dx?: number
+  dy?: number
+  key?: string
+  text?: string
+  url?: string
+  mods?: number
+}
+
+/** Live host-browser page that streams static DOM snapshots and accepts remote input. */
+export class MirrorSession {
+  private timer: NodeJS.Timeout | null = null
+  private lastHash = ''
+  private closed = false
+  private capturing = false
+
+  constructor(
+    private readonly page: Page,
+    private readonly onSnapshot: (snap: MirrorSnapshot) => void,
+    private readonly hideCss?: (url: string) => string,
+  ) {
+    this.page.on('close', () => { this.closed = true; this.stopTimer() })
+    this.timer = setInterval(() => { void this.capture(false) }, 380)
+  }
+
+  private stopTimer(): void {
+    if (this.timer) { clearInterval(this.timer); this.timer = null }
+  }
+
+  async capture(force: boolean): Promise<void> {
+    if (this.closed || this.capturing || this.page.isClosed()) return
+    this.capturing = true
+    try {
+      const url = this.page.url()
+      if (!/^https?:/i.test(url)) return
+      const css = this.hideCss?.(url) ?? ''
+      if (css) {
+        await soon(this.page.evaluate((c: string) => {
+          if (document.querySelector('style[data-cb-filters]')) return
+          const s = document.createElement('style')
+          s.setAttribute('data-cb-filters', '')
+          s.textContent = c
+          ;(document.head || document.documentElement)?.append(s)
+        }, css), 2000).catch(() => {})
+      }
+      const res = await soon(this.page.evaluate(mirrorShotHere), 4000).catch(() => null)
+      if (!res || this.closed) return
+      const hash = createHash('sha256').update(res.url).update('\0').update(res.html).digest('base64url').slice(0, 16)
+      if (!force && hash === this.lastHash) return
+      this.lastHash = hash
+      this.onSnapshot({ ...res, hash })
+    } finally {
+      this.capturing = false
+    }
+  }
+
+  async dispatch(input: MirrorInput): Promise<void> {
+    if (this.closed || this.page.isClosed()) return
+    try {
+      switch (input.kind) {
+        case 'click':
+        case 'dblclick':
+        case 'contextmenu': {
+          const x = Number(input.x) || 0
+          const y = Number(input.y) || 0
+          const mods = Number(input.mods) || 0
+          const held: string[] = []
+          if (mods & 1) held.push('Control')
+          if (mods & 2) held.push('Meta')
+          if (mods & 4) held.push('Shift')
+          if (mods & 8) held.push('Alt')
+          for (const k of held) await this.page.keyboard.down(k)
+          try {
+            await this.page.mouse.click(x, y, {
+              button: input.kind === 'contextmenu' ? 'right' : 'left',
+              clickCount: input.kind === 'dblclick' ? 2 : 1,
+            })
+          } finally {
+            for (const k of held.reverse()) await this.page.keyboard.up(k)
+          }
+          break
+        }
+        case 'type':
+          if (input.text) await this.page.keyboard.insertText(input.text)
+          break
+        case 'key':
+          if (input.key) await this.page.keyboard.press(input.key)
+          break
+        case 'wheel':
+          await this.page.mouse.move(Number(input.x) || 0, Number(input.y) || 0)
+          await this.page.mouse.wheel(Number(input.dx) || 0, Number(input.dy) || 0)
+          break
+        case 'scroll':
+          await this.page.evaluate(([x, y]) => window.scrollTo(x, y), [Number(input.x) || 0, Number(input.y) || 0])
+          break
+        case 'navigate':
+          if (input.url && /^https?:/i.test(input.url)) await this.page.goto(input.url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS }).catch(() => {})
+          break
+        case 'back':
+          await this.page.goBack({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
+          break
+        case 'forward':
+          await this.page.goForward({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {})
+          break
+      }
+      setTimeout(() => { void this.capture(false) }, 120)
+    } catch { /* host page navigated or closed */ }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    this.stopTimer()
+    if (!this.page.isClosed()) await this.page.close().catch(() => {})
+  }
 }
 
 /** A request that got no answer, as browsers put it: `Failed to fetch`. */
@@ -63,13 +251,28 @@ export class NoAnswer extends Error {
 }
 
 const TIMEOUT_MS = 40_000
+const SETTLE_MS = 8_000
 const MAX_BYTES = 48 * 1024 * 1024
+const MAX_HEARD = 8 * 1024 * 1024
 const MAX_TABS = 12
 const MAX_IDLE = 2
 /** How long a site's check of its visitor may take before the page is shown as it is. */
 const CHECK_MS = 10_000
+/** Cosmetic CSS and a settled snapshot must not wait forever on a stuck frame. */
+const HIDE_MS = 8_000
+const SHOT_MS = 12_000
+/** Headed windows sit here until a check or a sign-in needs them. */
+const PARKED = { left: -10_000, top: 40, width: 1280, height: 800 }
+const SHOWN = { left: 80, top: 80, width: 1280, height: 800 }
 const CHECK_STATUS = new Set([202, 403, 429, 503])
 const EMPTY = '<!doctype html><title>Shared browser</title><body style="font:16px system-ui;padding:2em">This tab loads the site you are sharing. Please leave it open.'
+/** Google and YouTube put this wall in front of the page that was asked for. */
+const CONSENT_HOST = /(?:^|\.)consent\.(?:google|youtube)\.com$/i
+const YOUTUBE_CONSENT = 'ytd-consent-bump-renderer, ytd-consent-bump-v2-lightbox, ytm-consent-bump-renderer'
+
+const consentHost = (url: string): boolean => {
+  try { return CONSENT_HOST.test(new URL(url).hostname) } catch { return false }
+}
 
 const bare = (url: string): string => new URL(url).href.split('#')[0]
 const firstOf = (request: Request): Request => { let r = request; for (let p = r.redirectedFrom(); p; p = r.redirectedFrom()) r = p; return r }
@@ -143,6 +346,8 @@ export class SiteBrowser extends EventEmitter {
   private readonly claimed = new WeakSet<Request>()
   private count = 0
   private closed = false
+  /** Once a check or a sign-in has needed the window, later tabs stay on screen. */
+  private windowShown = false
 
   constructor(private readonly options: SiteBrowserOptions) {
     super()
@@ -150,19 +355,34 @@ export class SiteBrowser extends EventEmitter {
     this.name = options.name ?? null
   }
 
+  /** Cookie, annoyance and tracker addresses the page should not load. */
+  useBlock(block: SiteBrowserOptions['block']): void { this.options.block = block }
+  /** Cosmetic rules every copy, and this window, apply. */
+  useHide(hide: SiteBrowserOptions['hide']): void { this.options.hide = hide }
+
   // ---- Starting it ----
 
   private async guarded(): Promise<{ server: string }> { return { server: (await (this.proxy ??= guardProxy(this.options.guard))).server } }
 
-  private async launch<T>(start: (type: typeof chromium, options: LaunchOptions, name: BrowserName) => Promise<T>): Promise<T> {
+  private pw: PlaywrightLike | null = null
+
+  private playwright(): PlaywrightLike {
+    return this.pw ??= this.options.playwright ?? loadPlaywright(this.options.playwrightPath)
+  }
+
+  private async launch<T>(start: (type: BrowserType, options: LaunchOptions, name: BrowserName) => Promise<T>): Promise<T> {
     const proxy = await this.guarded()
+    const pw = this.playwright()
     for (const name of this.name ? [this.name] : BROWSERS) {
-      const type = name === 'firefox' ? firefox : name === 'safari' ? webkit : chromium
+      const type = name === 'firefox' ? pw.firefox : name === 'safari' ? pw.webkit : pw.chromium
+      if (!type) continue
       try {
         const made = await start(type, {
           headless: this.headless, proxy, handleSIGINT: false, handleSIGTERM: false, ...(name === 'chrome' ? { channel: 'chrome' } : {}),
           // Pictures and scripts are asked for by name here, not by a tag. Firefox would withhold some of them.
           ...(name === 'firefox' ? { firefoxUserPrefs: { 'browser.opaqueResponseBlocking': false } } : {}),
+          // Headed Chrome and Chromium can sit off-screen. Firefox and WebKit keep a visible window.
+          ...(name === 'chrome' || name === 'chromium' ? { args: this.parkArgs() } : {}),
         }, name)
         this.name = name
         return made
@@ -186,7 +406,7 @@ export class SiteBrowser extends EventEmitter {
       const { cdp } = this.options
       const endpoint = cdp === 'auto' ? (await discoverCdpEndpoints())[0]?.endpoint : cdp
       if (!endpoint) throw new Error('No browser with remote debugging was found. Start Chrome with --remote-debugging-port=9222 and its own --user-data-dir, or use --profile.')
-      const browser = await chromium.connectOverCDP(endpoint)
+      const browser = await this.playwright().chromium.connectOverCDP(endpoint)
       browser.on('disconnected', () => { this.attached = null })
       return browser
     })().catch((err: unknown) => { this.attached = null; throw err })
@@ -231,7 +451,61 @@ export class SiteBrowser extends EventEmitter {
     const { context } = await this.place('personal')
     if (this.options.cdp) return
     const page = context.pages()[0] ?? await context.newPage()
+    await this.reveal(page)
     void page.goto(signInAt).catch(() => {})
+  }
+
+  /** Move a headed Chromium window aside. If the OS will not, the window stays where it is. */
+  private parkArgs(): string[] {
+    if (this.headless) return []
+    const args = [`--window-size=${PARKED.width},${PARKED.height}`, `--window-position=${PARKED.left},${PARKED.top}`]
+    // Wayland Chrome ignores off-screen positions unless it uses the Wayland backend.
+    if (process.platform === 'linux' && process.env.WAYLAND_DISPLAY) args.push('--ozone-platform=wayland')
+    return args
+  }
+
+  private async settleWindow(page: Page): Promise<void> {
+    if (this.headless || this.options.cdp) return
+    if (this.windowShown) await this.reveal(page)
+    else await this.park(page)
+  }
+
+  private async park(page: Page): Promise<void> {
+    const at = await this.windowAt(page)
+    if (at && at.left <= -1_000) return
+    await this.moveWindow(page, PARKED)
+  }
+
+  private async reveal(page: Page): Promise<void> {
+    if (this.headless || this.options.cdp) return
+    this.windowShown = true
+    await this.moveWindow(page, SHOWN)
+    await page.bringToFront().catch(() => {})
+  }
+
+  private async windowAt(page: Page): Promise<{ left: number; top: number; width: number; height: number } | null> {
+    try {
+      const session = await page.context().newCDPSession(page)
+      try {
+        const { windowId } = await session.send('Browser.getWindowForTarget')
+        const { bounds } = await session.send('Browser.getWindowBounds', { windowId })
+        return { left: bounds.left ?? 0, top: bounds.top ?? 0, width: bounds.width ?? PARKED.width, height: bounds.height ?? PARKED.height }
+      } finally { await session.detach().catch(() => {}) }
+    } catch { return null }
+  }
+
+  private async moveWindow(page: Page, at: { left: number; top: number; width: number; height: number }): Promise<void> {
+    try {
+      const session = await page.context().newCDPSession(page)
+      try {
+        const { windowId } = await session.send('Browser.getWindowForTarget')
+        const { bounds } = await session.send('Browser.getWindowBounds', { windowId })
+        await session.send('Browser.setWindowBounds', {
+          windowId,
+          bounds: { windowState: 'normal', left: at.left, top: at.top, width: bounds.width ?? at.width, height: bounds.height ?? at.height },
+        })
+      } finally { await session.detach().catch(() => {}) }
+    } catch { /* Firefox, WebKit, or a window the OS will not move */ }
   }
 
   // ---- Tabs ----
@@ -240,6 +514,8 @@ export class SiteBrowser extends EventEmitter {
     const page = await place.context.newPage()
     place.pages.add(page)
     page.on('close', () => place.pages.delete(page))
+    await page.addInitScript(captureHere)
+    await this.settleWindow(page)
     return page
   }
 
@@ -338,22 +614,53 @@ export class SiteBrowser extends EventEmitter {
     const place = await this.place(world)
     await this.checkBefore(place, url)
     const page = use(this.idle(place) ?? await this.fresh(place))
-    let phase: 'empty' | 'go' | 'held' | 'free' | 'left' = 'empty'
+    let phase: 'empty' | 'go' | 'held' | 'free' | 'live' | 'left' = 'empty'
     let open: () => void = () => {}
     let gate = new Promise<void>(resolve => { open = resolve })
-    // The copies run the page. Here its scripts get to load or send something only if the site checks its visitor.
+    const sources: Source[] = []
+    const heard: Heard[] = []
+    let heardBytes = 0
+    let capturing = 0
+    const capture = async (r: Response): Promise<void> => {
+      if (phase !== 'live' || isRedirect(r)) return
+      capturing++
+      try {
+        const req = r.request()
+        const kind = req.resourceType()
+        if (kind === 'document' && isMain(req, page)) return
+        const bytes = new Uint8Array(await r.body())
+        if (bytes.length > MAX_BYTES) return
+        const headers = await r.allHeaders().catch(() => r.headers())
+        const type = headers['content-type'] ?? ''
+        const at = r.url()
+        if (['script', 'stylesheet', 'image', 'font', 'media', 'document'].includes(kind)) sources.push({ url: at, type, bytes, kind, headers })
+        if (['xhr', 'fetch', 'eventsource'].includes(kind) && heardBytes + bytes.length <= MAX_HEARD) {
+          const posted = req.postDataBuffer()
+          heard.push({ url: at, method: req.method(), status: r.status(), headers, bytes, body: posted ? new Uint8Array(posted) : null })
+          heardBytes += bytes.length
+        }
+      } catch { /* a redirect or a body the browser will not give */ }
+      finally { capturing-- }
+    }
+    // The page runs here as in any browser. Cookie notices and annoyances are not loaded.
     const pass = async (route: Route): Promise<void> => {
-      if (isMain(route.request(), page)) {
+      const request = route.request()
+      if (isMain(request, page)) {
         if (phase === 'empty') return route.fulfill({ contentType: 'text/html;charset=utf-8', body: EMPTY })
         if (phase === 'go') { phase = 'held'; return route.continue() }
-      } else if (phase !== 'free') await gate
-      return phase === 'free' ? route.continue() : route.abort()
+      } else if (phase !== 'free' && phase !== 'live') await gate
+      if (phase === 'live' && this.options.block?.(request.url(), page.url() || url, request.resourceType())) return route.abort()
+      return phase === 'free' || phase === 'live' ? route.continue() : route.abort()
     }
     const held = (route: Route): Promise<void> => pass(route).catch(() => {})
     const landed: Array<Response | null> = []
     let wake: () => void = () => {}
     const onResponse = (r: Response): void => {
-      if (phase === 'empty' || phase === 'left' || !isMain(r.request(), page) || isRedirect(r)) return
+      if (phase === 'empty' || phase === 'left') return
+      if (!isMain(r.request(), page) || isRedirect(r)) {
+        void capture(r)
+        return
+      }
       // Past the check: what comes now is the page again.
       if (phase === 'free') { phase = 'held'; gate = new Promise<void>(resolve => { open = resolve }) }
       landed.push(r)
@@ -393,8 +700,45 @@ export class SiteBrowser extends EventEmitter {
       }
       // Whatever the site asks for can be answered in the window.
       stays = isCheck(got) && !this.headless
-      if (stays) this.emit('check', got.url)
-      return got
+      const turnedAway = isCheck(got) && !saysMuch(got)
+      if (stays) await this.reveal(page)
+      if (stays && !turnedAway) this.emit('check', got.url)
+      if (turnedAway || stays || !/html|^$/i.test(got.headers['content-type'] ?? 'text/html')) return { ...got, turnedAway }
+      sources.length = 0
+      heard.length = 0
+      heardBytes = 0
+      phase = 'live'
+      open()
+      await page.waitForLoadState('load', { timeout: SETTLE_MS }).catch(() => {})
+      await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {})
+      for (const until = Date.now() + 1_000; capturing && Date.now() < until;) await new Promise(r => setTimeout(r, 20))
+      await this.answerConsent(page)
+      const landed = page.url()
+      if (/^https?:/i.test(landed)) got = { ...got, url: landed }
+      const hide = this.options.hide?.(page.url() || got.url) ?? ''
+      if (hide) {
+        const inject = (css: string): void => {
+          if (document.querySelector('style[data-cb-filters]')) return
+          const s = document.createElement('style')
+          s.setAttribute('data-cb-filters', '')
+          s.textContent = css
+          ;(document.head || document.documentElement)?.append(s)
+        }
+        await soon(page.evaluate(inject, hide), HIDE_MS).catch(() => {})
+        await Promise.all(page.frames().map(frame => frame === page.mainFrame() || frame.isDetached() ? null : soon(frame.evaluate(inject, hide), HIDE_MS).catch(() => {})))
+      }
+      const hooks = await soon(page.evaluate(hooksHere), SHOT_MS).catch(() => [] as Hook[])
+      const html = await soon(page.evaluate(snapshotHere), SHOT_MS).catch(() => '')
+      const frames: FrameShot[] = []
+      for (const frame of page.frames()) {
+        if (frame === page.mainFrame() || frame.isDetached()) continue
+        const at = frame.url()
+        if (!/^https?:/i.test(at)) continue
+        const frameHooks = await soon(frame.evaluate(hooksHere), HIDE_MS).catch(() => [] as Hook[])
+        const shot = await soon(frame.evaluate(snapshotHere), HIDE_MS).catch(() => '')
+        if (shot) frames.push({ url: at, html: shot, hooks: frameHooks })
+      }
+      return { ...got, turnedAway, ...(html ? { html, sources, heard, frames, hooks } : {}) }
     } finally {
       page.off('response', onResponse)
       page.off('requestfailed', onFailed)
@@ -404,6 +748,60 @@ export class SiteBrowser extends EventEmitter {
         void this.leave(place, page, held)
       }
     }
+  }
+
+  /** A consent wall is answered with only what is necessary, then the page that follows is the one shared. */
+  private async answerConsent(page: Page): Promise<void> {
+    for (let step = 0; step < 3; step++) {
+      if (!(await this.consentUp(page))) return
+      if (!(await this.clickRefuse(page))) return
+      const before = page.url()
+      await Promise.race([
+        page.waitForURL(url => url.href !== before, { timeout: SETTLE_MS }).catch(() => {}),
+        page.waitForSelector(YOUTUBE_CONSENT, { state: 'hidden', timeout: SETTLE_MS }).catch(() => {}),
+      ])
+      await page.waitForLoadState('load', { timeout: SETTLE_MS }).catch(() => {})
+      await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {})
+    }
+  }
+
+  private async consentUp(page: Page): Promise<boolean> {
+    if (consentHost(page.url())) return true
+    const here = await soon(page.evaluate(sel => {
+      if (document.querySelector(sel)) return true
+      const action = [...document.forms].map(form => form.getAttribute('action') ?? '').join(' ')
+      const words = document.body?.innerText ?? ''
+      return /consent/i.test(`${location.href} ${document.title} ${action}`) && /\bcookies?\b|\bconsent\b|einwilligung/i.test(words)
+    }, YOUTUBE_CONSENT), 2_000).catch(() => false)
+    if (here) return true
+    return page.frames().some(frame => frame !== page.mainFrame() && !frame.isDetached() && consentHost(frame.url()))
+  }
+
+  private async clickRefuse(page: Page): Promise<boolean> {
+    for (const frame of page.frames()) {
+      if (frame.isDetached()) continue
+      if (await this.clickRefuseIn(frame)) return true
+    }
+    return false
+  }
+
+  private async clickRefuseIn(frame: Frame): Promise<boolean> {
+    const buttons = frame.locator('button, [role="button"], input[type="submit"], input[type="button"]')
+    const n = Math.min(await buttons.count().catch(() => 0), 40)
+    for (let i = 0; i < n; i++) {
+      const button = buttons.nth(i)
+      if (!(await button.isVisible().catch(() => false))) continue
+      const text = ((await button.innerText().catch(() => '')) || '').replace(/\s+/g, ' ').trim()
+      const aria = (await button.getAttribute('aria-label').catch(() => null)) ?? ''
+      const value = (await button.getAttribute('value').catch(() => null)) ?? ''
+      if (![text, aria, value].some(label => label && refuses(label))) continue
+      await button.scrollIntoViewIfNeeded().catch(() => {})
+      try {
+        await button.click({ timeout: 4_000 })
+        return true
+      } catch { /* the next refuse button, if this one is covered */ }
+    }
+    return false
   }
 
   private async leave(place: Place, page: Page, held: (route: Route) => Promise<void>): Promise<void> {
@@ -536,6 +934,45 @@ export class SiteBrowser extends EventEmitter {
     return { local, session: Object.assign({}, ...sessions) as Record<string, string> }
   }
 
+  /** Opens a live mirrored page on the host browser that streams static DOM snapshots and takes remote inputs. */
+  async openMirror(world: World, url: string, onSnapshot: (snap: MirrorSnapshot) => void): Promise<MirrorSession> {
+    const place = await this.place(world)
+    await this.checkBefore(place, url)
+    const page = await this.fresh(place)
+    if (this.options.block) {
+      await page.route('**/*', route => {
+        const req = route.request()
+        if (this.options.block?.(req.url(), page.url() || url, req.resourceType())) return route.abort().catch(() => {})
+        return route.continue().catch(() => {})
+      })
+    }
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS }).catch(() => {})
+    const session = new MirrorSession(page, onSnapshot, this.options.hide)
+    await session.capture(true)
+    return session
+  }
+
+  /** Downscales a large photo to crisp WebP using the running browser's canvas (no native deps). */
+  async compressImage(bytes: Uint8Array, mime: string, maxDim = 1600): Promise<{ bytes: Uint8Array; type: string } | null> {
+    if (this.closed || !this.places.size) return null
+    try {
+      const place = await this.place('own')
+      const page = this.idle(place) ?? await this.fresh(place)
+      try {
+        const base64 = Buffer.from(bytes).toString('base64')
+        const out = await soon(page.evaluate(compressImageHere, { base64, mime, maxDim }), 4000).catch(() => null)
+        if (!out) return null
+        const compressed = new Uint8Array(Buffer.from(out, 'base64'))
+        return compressed.length < bytes.length * 0.8 ? { bytes: compressed, type: 'image/webp' } : null
+      } finally {
+        if (place.idle.length < MAX_IDLE && !page.isClosed()) place.idle.push(page)
+        else await page.close().catch(() => {})
+      }
+    } catch {
+      return null
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true
     const personal = this.options.cdp ? null : await this.places.get('personal')?.catch(() => null)
@@ -558,6 +995,10 @@ export class SiteBrowser extends EventEmitter {
 /** A page that looks into who is asking, and goes on to the real one by itself. */
 const isCheck = ({ status, headers, bytes }: Got): boolean =>
   CHECK_STATUS.has(status) && /html/i.test(headers['content-type'] ?? '') && /<script/i.test(Buffer.from(bytes).toString('latin1'))
+
+/** Some real pages come with such a status, too. Those have something to read. */
+const saysMuch = ({ bytes }: Got): boolean =>
+  Buffer.from(bytes).toString('utf8').replace(/<(script|style|title|svg)\b[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<[^>]*>/gi, ' ').replace(/\s+/g, ' ').length > 600
 
 function partsOf(tab: Tab, key: string): AsyncIterable<Uint8Array> & { end(): void; whenOver(go: () => void): void } {
   const parts: Uint8Array[] = []
@@ -603,6 +1044,136 @@ interface Sockets {
   cbNext(): Promise<Told[]>
 }
 type Told = [key: string, kind: string, data: string, more: string]
+
+function hooksHere(): Hook[] {
+  return ((globalThis as unknown as { __cb_hooks?: Hook[] }).__cb_hooks ?? []).slice(0, 4_000)
+}
+
+function captureHere(): void {
+  const hooks: Array<{ kind: string; script: string; type?: string }> = []
+  Object.defineProperty(globalThis, '__cb_hooks', { value: hooks })
+  const note = (kind: string, type?: string): void => {
+    if (hooks.length >= 4_000 || type?.startsWith('__playwright')) return
+    hooks.push({ kind, script: scriptOf(), ...(type ? { type } : {}) })
+  }
+  const scriptOf = (): string => {
+    const current = document.currentScript
+    if (current instanceof HTMLScriptElement) return current.src || location.href
+    for (const line of (new Error().stack ?? '').split('\n')) {
+      if (/captureHere|__cb_hooks|playwright/i.test(line)) continue
+      const found = /((?:https?|blob):[^)\s]+):\d+:\d+/.exec(line)
+      if (found) return found[1]
+    }
+    return ''
+  }
+  const realAdd = EventTarget.prototype.addEventListener
+  EventTarget.prototype.addEventListener = function (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void {
+    note('listen', String(type))
+    return realAdd.call(this, type, listener, options)
+  }
+  const realTimeout = window.setTimeout.bind(window)
+  const realInterval = window.setInterval.bind(window)
+  window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+    note('timeout')
+    return realTimeout(fn, delay, ...args)
+  }) as typeof setTimeout
+  window.setInterval = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+    note('interval')
+    return realInterval(fn, delay, ...args)
+  }) as typeof setInterval
+  const seenDom = new Set<string>()
+  const observer = new MutationObserver(() => {
+    const script = scriptOf()
+    if (seenDom.has(script)) return
+    seenDom.add(script)
+    note('dom')
+  })
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+}
+
+function snapshotHere(): string {
+  const MAX_CANVAS_URL = 256_000
+  for (const canvas of document.querySelectorAll('canvas')) {
+    if (!canvas.width || !canvas.height) continue
+    try {
+      // WebGL canvases without preserveDrawingBuffer produce blank snapshots and are redrawn by scripts.
+      if (canvas.getContext('2d')) {
+        const url = canvas.toDataURL()
+        if (url.length <= MAX_CANVAS_URL) canvas.setAttribute('data-cb-canvas', url)
+      }
+    } catch { /* a canvas the page will not read */ }
+  }
+  const secretSel = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-chronolog-redact],[data-sensitive]'
+  for (const el of document.querySelectorAll('input, textarea, option')) {
+    if (el.closest(secretSel)) continue
+    if (el instanceof HTMLInputElement) {
+      if (el.type === 'checkbox' || el.type === 'radio') {
+        if (el.checked) el.setAttribute('checked', '')
+        else el.removeAttribute('checked')
+      } else el.setAttribute('value', el.value)
+    } else if (el instanceof HTMLTextAreaElement) el.textContent = el.value
+    else if (el instanceof HTMLOptionElement) {
+      if (el.selected) el.setAttribute('selected', '')
+      else el.removeAttribute('selected')
+    }
+  }
+  return `<!doctype html>${document.documentElement.outerHTML}`
+}
+
+function mirrorShotHere(): { url: string; title: string; html: string; viewport: { w: number; h: number } } {
+  const secretSel = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-chronolog-redact],[data-sensitive]'
+  const clone = document.documentElement.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('script, noscript').forEach(n => n.remove())
+  const origInputs = document.querySelectorAll('input, textarea, select')
+  const cloneInputs = clone.querySelectorAll('input, textarea, select')
+  origInputs.forEach((orig, i) => {
+    const copy = cloneInputs[i]
+    if (!copy || orig.closest(secretSel)) {
+      if (copy?.hasAttribute('value')) copy.setAttribute('value', '')
+      return
+    }
+    if (orig instanceof HTMLInputElement) {
+      if (orig.type === 'checkbox' || orig.type === 'radio') {
+        if (orig.checked) copy.setAttribute('checked', '')
+        else copy.removeAttribute('checked')
+      } else copy.setAttribute('value', orig.value)
+    } else if (orig instanceof HTMLTextAreaElement) copy.textContent = orig.value
+    else if (orig instanceof HTMLSelectElement && copy instanceof HTMLSelectElement) {
+      Array.from(orig.options).forEach((o, j) => {
+        if (copy.options[j]) copy.options[j].selected = o.selected
+      })
+    }
+  })
+  return {
+    url: location.href,
+    title: document.title,
+    html: `<!doctype html>${clone.outerHTML}`,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+  }
+}
+
+async function compressImageHere({ base64, mime, maxDim }: { base64: string; mime: string; maxDim: number }): Promise<string | null> {
+  const bin = atob(base64)
+  const arr = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
+  const bmp = await createImageBitmap(new Blob([arr], { type: mime }))
+  try {
+    const scale = Math.min(1, maxDim / Math.max(1, bmp.width, bmp.height))
+    const w = Math.max(1, Math.round(bmp.width * scale))
+    const h = Math.max(1, Math.round(bmp.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(bmp, 0, 0, w, h)
+    const dataUrl = canvas.toDataURL('image/webp', 0.82)
+    if (!dataUrl.startsWith('data:image/webp;base64,')) return null
+    return dataUrl.slice('data:image/webp;base64,'.length)
+  } finally {
+    bmp.close()
+  }
+}
 
 function prepareHere(): void {
   const world = globalThis as unknown as Sockets

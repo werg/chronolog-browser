@@ -114,18 +114,65 @@ test('requests are the browser\'s own: who it is, where they come from, and what
   assert.equal(seen.at(-1)!.origin, site)
 })
 
-test('a site that first checks its visitor gets to do so, and a page runs only in the copies', async t => {
+test('a site that first checks its visitor gets to do so, and the page then runs in the browser', async t => {
   let ran = 0
   const site = await upstream(t, (req, res) => {
     res.setHeader('content-type', 'text/html')
     if (req.url === '/ran') { ran++; return res.end() }
-    if (/ok=1/.test(req.headers.cookie ?? '')) return res.end('<h1>The page</h1><script>fetch("/ran")</script>')
+    if (/ok=1/.test(req.headers.cookie ?? '')) return res.end('<h1>The page</h1><p id="out"></p><script>document.getElementById("out").textContent = "filled"; fetch("/ran")</script>')
     res.writeHead(403).end('<script>setTimeout(() => { document.cookie = "ok=1"; location.reload() }, 200)</script>One moment')
   })
   const got = await make(t).fetch(get(`${site}/`, { navigation: true }))
   assert.equal(got.status, 200)
   assert.match(text(got.bytes), /The page/)
-  assert.equal(ran, 0)
+  assert.match(got.html ?? '', /filled/)
+  assert.ok((got.hooks ?? []).some(h => h.kind === 'dom' || h.kind === 'listen' || h.kind === 'timeout'))
+  assert.equal(ran, 1)
+})
+
+test('a consent wall is refused, and the page it stood in front of is shared', async t => {
+  const site = await upstream(t, (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    res.setHeader('content-type', 'text/html')
+    if (url.pathname === '/place') {
+      if (/chose=accept/.test(req.headers.cookie ?? '')) return res.end('<h1>Accepted everything</h1>')
+      if (/chose=reject/.test(req.headers.cookie ?? '')) return res.end('<h1>Lisbon map</h1><p>The river and the castle, with the streets between them.</p>')
+      res.writeHead(302, { location: `/consent?continue=${encodeURIComponent('/place')}` }).end()
+      return
+    }
+    if (url.pathname !== '/consent') return res.end('<p>elsewhere</p>')
+    if (/chose=reject/.test(req.headers.cookie ?? '')) {
+      res.writeHead(302, { location: url.searchParams.get('continue') || '/place' }).end()
+      return
+    }
+    res.end(`<!doctype html><title>Before you continue</title><body>
+      <h1>Before you continue</h1>
+      <p>We use cookies and data to keep this service working.</p>
+      <button id="yes">Accept all</button>
+      <button id="no">Reject all</button>
+      <script>
+        const go = choice => { document.cookie = 'chose=' + choice + '; path=/'; location = new URLSearchParams(location.search).get('continue') || '/place' }
+        document.getElementById('yes').onclick = () => go('accept')
+        document.getElementById('no').onclick = () => go('reject')
+      </script>
+    </body>`)
+  })
+  const got = await make(t).fetch(get(`${site}/consent?continue=${encodeURIComponent('/place')}`, { navigation: true }))
+  assert.match(got.url, /\/place/)
+  assert.match(got.html ?? '', /Lisbon map/)
+  assert.doesNotMatch(got.html ?? '', /Before you continue/)
+  assert.doesNotMatch(got.html ?? '', /chose=accept/)
+})
+
+test('a page that turns its visitor away is not passed on, but one that says something is', async t => {
+  const site = await upstream(t, (req, res) => {
+    res.writeHead(req.url === '/away' ? 429 : 403, { 'content-type': 'text/html' })
+    res.end(req.url === '/away' ? `<title>Bot or Not?</title><script>${'x()\n'.repeat(500)}</script><p>Show us your human side` : `<script>0</script><p>${'For members only. '.repeat(60)}`)
+  })
+  const fetcher = make(t)
+  const [away, said] = await Promise.all(['/away', '/members'].map(p => fetcher.fetch(get(site + p, { navigation: true }))))
+  assert.deepEqual([away.status, away.headers['x-shared-browser']], [429, 'turned-away'])
+  assert.match(text(said.bytes), /For members only/)
 })
 
 test('storage starts from the hoster and stays with that origin', async t => {

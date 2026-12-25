@@ -197,6 +197,8 @@ test('consent banners, ad slots, payments, captchas and paywalls leave the share
   assert.ok(rewritten.includes('data-cb-core'), rewritten)
   assert.equal(isCruftMarkup('div', name => name === 'class' ? 'govuk-cookie-banner' : null), true)
   assert.equal(isCruftMarkup('article', () => null), false)
+  assert.equal(isCruftMarkup('ytd-consent-bump-v2-lightbox', () => null), true)
+  assert.equal(rewriteHtml('<body><h1>Lisbon</h1><ytd-consent-bump-v2-lightbox>Before you continue to YouTube</ytd-consent-bump-v2-lightbox></body>', URL_).html.includes('Before you continue to YouTube'), false)
 })
 
 test('first-party walls leave the reading page, and wall flags stay off', () => {
@@ -256,6 +258,14 @@ test('readable HTML rewrite pretty-prints inline scripts', () => {
   assert.match(html, /__cb_loc\.href/)
   const fast = rewriteHtml('<script>var a=!0;location.href</script>', URL_).html
   assert.match(fast, /var a=!0/)
+})
+
+test('a settled page holds its scripts until they are hooked in', () => {
+  const { html } = rewriteHtml('<script src="/a.js"></script><script type=module src="/m.js"></script><script>go()</script>', URL_, { holdScripts: true })
+  assert.match(html, /type="application\/cb-script"[^>]*src="cbres:0:"|src="cbres:0:"[^>]*type="application\/cb-script"/)
+  assert.match(html, /type="application\/cb-module"/)
+  assert.match(html, /<script type="application\/cb-script">/)
+  assert.equal(rewriteHtml('<script src="/a.js"></script>', URL_).html.includes('application/cb-script'), false)
 })
 
 test('markup written later keeps absolute script addresses', () => {

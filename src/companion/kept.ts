@@ -7,7 +7,12 @@ import type { Hide } from '../types.js'
 
 /** Per site: what every page of it can bear. */
 const MAX_HIDES = 20
-interface Stored { refuseCookies: boolean; loadDirectly: boolean; sites: Record<string, Array<{ selector: string; label: string }>> }
+interface Stored {
+  refuseCookies: boolean
+  loadDirectly: boolean
+  compressImages?: boolean
+  sites: Record<string, Array<{ selector: string; label: string; mode?: 'hide' | 'blur' }>>
+}
 
 /** A selector and nothing else: it ends up in a style sheet. */
 export const isSelector = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0 && s.length <= 400 && !/[{}<]/.test(s)
@@ -16,12 +21,14 @@ export class Kept {
   private readonly sites = new Map<string, Hide[]>()
   refuseCookies = false
   loadDirectly = true
+  compressImages = false
 
   /** Without a file it lasts as long as this runs. */
   constructor(private readonly file: string | null) {
-    const { refuseCookies, loadDirectly, sites } = this.read()
+    const { refuseCookies, loadDirectly, compressImages, sites } = this.read()
     this.refuseCookies = refuseCookies
     this.loadDirectly = loadDirectly
+    this.compressImages = Boolean(compressImages)
     for (const [origin, hides] of Object.entries(sites)) this.sites.set(origin, hides.map(h => ({ ...h, by: '' })))
   }
 
@@ -54,6 +61,11 @@ export class Kept {
     this.write(stored => { stored.loadDirectly = on })
   }
 
+  setCompress(on: boolean): void {
+    this.compressImages = on
+    this.write(stored => { stored.compressImages = on })
+  }
+
   private read(): Stored {
     const found: Stored = { refuseCookies: false, loadDirectly: true, sites: {} }
     if (!this.file) return found
@@ -61,16 +73,19 @@ export class Kept {
     try { raw = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<Stored> | null } catch { return found }
     found.refuseCookies = raw?.refuseCookies === true
     found.loadDirectly = raw?.loadDirectly !== false
+    if (raw?.compressImages === true) found.compressImages = true
     for (const [origin, hides] of Object.entries(raw?.sites ?? {})) {
       if (!Array.isArray(hides)) continue
-      found.sites[origin] = hides.filter(h => isSelector(h?.selector)).slice(0, MAX_HIDES).map(h => ({ selector: h.selector, label: String(h.label ?? '').slice(0, 80) }))
+      found.sites[origin] = hides.filter(h => isSelector(h?.selector)).slice(0, MAX_HIDES).map(h => ({
+        selector: h.selector, label: String(h.label ?? '').slice(0, 80), ...(h.mode === 'blur' ? { mode: 'blur' as const } : {}),
+      }))
     }
     return found
   }
 
   private writeSite(origin: string): void {
     this.write(({ sites }) => {
-      if (this.hides(origin).length) sites[origin] = this.hides(origin).map(({ selector, label }) => ({ selector, label }))
+      if (this.hides(origin).length) sites[origin] = this.hides(origin).map(({ selector, label, mode }) => ({ selector, label, ...(mode === 'blur' ? { mode } : {}) }))
       else delete sites[origin]
     })
   }

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Share this tab</title>
+  <style>
+    body { margin: 0; padding: 14px; width: 320px; font: 13px/1.45 system-ui, sans-serif; color: #162022; background: #fff; }
+    h1 { margin: 0 0 6px; font-size: 15px; }
+    .url { margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; background: #f3efe6; font-size: 12px; word-break: break-all; color: #39484c; }
+    .status { margin: 0 0 10px; padding: 7px 10px; border-radius: 8px; font-size: 12px; }
+    .status.ok { background: #e8f5ee; color: #164e2e; border: 1px solid #2e9e5b; }
+    .status.wait { background: #f3efe6; color: #5a676b; border: 1px solid #e2dfd7; }
+    .row { display: flex; gap: 6px; margin-bottom: 8px; }
+    button { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid #cfc9bc; background: #fff; color: #162022; font: inherit; cursor: pointer; }
+    button.primary { background: #0f5c6e; color: #fff; border-color: transparent; font-weight: 600; }
+    button:disabled { opacity: .5; cursor: default; }
+    label { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 12px; }
+    code { display: block; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: #f3efe6; font-size: 11px; word-break: break-all; }
+    .msg { margin: 8px 0 0; font-size: 12px; color: #0f5c6e; min-height: 1.2em; }
+  </style>
+</head>
+<body>
+  <h1>Share this tab</h1>
+  <div id="url" class="url">Reading current tab…</div>
+  <div id="status" class="status wait">Checking for local companion…</div>
+  <label><input id="mirror" type="checkbox"> Mirror my exact view (best for signed-in feeds &amp; strict sites)</label>
+  <div class="row">
+    <button id="share" class="primary" disabled>Send to shared room</button>
+    <button id="launch">Launch app</button>
+  </div>
+  <code id="cmd"></code>
+  <p id="msg" class="msg"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

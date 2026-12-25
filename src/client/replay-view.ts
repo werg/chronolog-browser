@@ -3,7 +3,7 @@
 import { h } from './dom.js'
 import { Player } from './recording.js'
 import type { Room } from './room.js'
-import type { PageOp, PageRecord } from '../types.js'
+import type { MomentMark, PageOp, PageRecord } from '../types.js'
 
 const quote = (text: string | undefined): string => (text ? ` “${text.length > 40 ? `${text.slice(0, 40)}…` : text}”` : '')
 
@@ -11,8 +11,9 @@ const quote = (text: string | undefined): string => (text ? ` “${text.length >
 export function describe(op: PageOp, name: (device: string) => string): string {
   const where = quote(op.at?.label ?? op.at?.text ?? op.at?.name)
   const did = {
-    click: `clicked${where || ' the page'}`, text: op.text ? `typed${quote(op.text)}` : 'deleted text', check: `${op.on ? 'ticked' : 'unticked'}${where || ' a box'}`,
+    click: `${op.button === 2 ? 'right-clicked' : op.clicks === 2 ? 'double-clicked' : 'clicked'}${where || ' the page'}`, text: op.text ? `typed${quote(op.text)}` : 'deleted text', check: `${op.on ? 'ticked' : 'unticked'}${where || ' a box'}`,
     select: `chose a value${where && ` in${where}`}`, key: `pressed ${op.key === ' ' ? 'Space' : op.key}`, drag: 'dragged', wheel: `zoomed${where && ` in${where}`}`, back: Number(op.text) > 0 ? 'went forward' : 'went back',
+    media: `${op.media?.action === 'pause' ? 'paused' : op.media?.action === 'seek' ? 'scrubbed' : 'played'} media`, dnd: `moved${where || ' an item'}`,
   }[op.kind]
   return `${name(op.author ?? '')} ${did}`
 }
@@ -53,6 +54,7 @@ export function replayView({ room, name, onClose }: { room: Room; name(device: s
     say('Loading the recording…')
     const recording = await room.load(record)
     if (closed) return
+    const marks: MomentMark[] = await room.marks(record.id).catch(() => [])
     const { ops } = recording
     const screen = h('div', { class: 'replay-screen' })
     const line = h('input', { type: 'range', min: 0, max: ops.length, value: 0, 'aria-label': 'Step' }) as HTMLInputElement
@@ -66,8 +68,25 @@ export function replayView({ room, name, onClose }: { room: Room; name(device: s
       const op = ops[made.step - 1]
       caption.textContent = `${made.step} of ${ops.length}${op ? ` · ${describe(op, name)} · ${new Date(op.atMs!).toLocaleTimeString()}` : ' · The page opened'}`
     }
-    body.replaceChildren(screen, h('div', { class: 'replay-bar' }, h('button', { type: 'button', onclick: () => void list().catch(failed) }, 'All recordings'),
-      h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, caption))
+    const chapters = pages.length > 1 ? h('div', { class: 'replay-chapters', role: 'navigation', 'aria-label': 'Pages in recording' },
+      ...pages.map((p, idx) => {
+        const label = (() => { try { return new URL(p.url).hostname.replace(/^www\./, '') } catch { return p.url.slice(0, 24) } })()
+        const active = p.id === record.id && p.atMs === record.atMs
+        return h('button', { type: 'button', class: active ? 'chapter active' : 'chapter', title: p.url, onclick: () => { if (!active) void open(p, pages).catch(failed) } }, `${idx + 1}. ${label}`)
+      })) : null
+    const markBar = marks.length ? h('div', { class: 'replay-marks', role: 'navigation', 'aria-label': 'Bookmarked moments' },
+      h('span', { class: 'small' }, 'Moments:'),
+      ...marks.map(m => h('button', {
+        type: 'button', class: 'mark-chip', title: `Jump to step ${m.opSeq} (marked by ${name(m.by)})`,
+        onclick: () => { made.play(false); void made.go(Math.min(ops.length, m.opSeq)) },
+      }, `★ ${m.label}`))) : null
+    body.replaceChildren(
+      ...(chapters ? [chapters] : []),
+      ...(markBar ? [markBar] : []),
+      screen,
+      h('div', { class: 'replay-bar' }, h('button', { type: 'button', onclick: () => void list().catch(failed) }, 'All recordings'),
+        h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, caption),
+    )
     const made: Player = player = new Player(recording, {
       onFrame: element => screen.append(element),
       onStep: () => { if (player === made) paint() },

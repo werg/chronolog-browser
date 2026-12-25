@@ -59,12 +59,19 @@ test('a feed, looked at together', { timeout: 120_000 }, async (t: TestContext) 
 
   await t.test('a pointer is on the same thing, however large the window, and goes when hidden', async () => {
     const button = frameOf(ada).locator('#row16')
+    await button.scrollIntoViewIfNeeded()
+    await frameOf(bob).locator('#row16').scrollIntoViewIfNeeded()
+    await until(async () => {
+      const on = await frameOf(bob).locator('#row16').boundingBox()
+      return Boolean(on && on.y >= 0 && on.y < (bob.viewportSize()?.height ?? 0))
+    }, 'the row is in view')
     await button.hover()
     const mark = bob.locator('.pointer[data-who="Ada"]')
     await mark.waitFor({ timeout: 5000 })
     await until(async () => {
-      const [at, on] = [(await mark.locator('svg').boundingBox())!, (await frameOf(bob).locator('#row16').boundingBox())!]
-      return at.x >= on.x - 5 && at.x <= on.x + on.width && at.y >= on.y - 5 && at.y <= on.y + on.height
+      const at = await mark.locator('svg').boundingBox()
+      const on = await frameOf(bob).locator('#row16').boundingBox()
+      return Boolean(at && on && at.x >= on.x - 5 && at.x <= on.x + on.width && at.y >= on.y - 5 && at.y <= on.y + on.height)
     }, 'on the row')
     await ada.getByRole('button', { name: 'who may control the page' }).click()
     await ada.getByLabel('The others see where I point').uncheck()
@@ -81,6 +88,7 @@ test('a feed, looked at together', { timeout: 120_000 }, async (t: TestContext) 
     await bob.getByRole('button', { name: 'Ask the person sharing' }).click({ timeout: 10_000 })
     await ada.getByRole('button', { name: 'Let Bob click and type' }).click({ timeout: 10_000 })
     await until(async () => !(await bob.locator('.status').innerText()).includes('watching'), 'control')
+    if (!(await ada.locator('.people select').isVisible())) await ada.getByRole('button', { name: 'who may control the page' }).click()
     assert.equal(await ada.locator('.people select').inputValue(), 'controller')
   })
 

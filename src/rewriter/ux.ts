@@ -160,7 +160,7 @@ const URL_IN_CODE = /https?:\/\/[^"'\\\s)]+/gi
 
 const CRUFT_MODULE = /^(?:ext\.centralNotice|ext\.wikimediaEvents|ext\.eventLogging)(?:\.|$)/i
 
-const CRUFT_TAGS = new Set(['ghcc-consent', 'cookie-consent', 'cookie-consent-link'])
+const CRUFT_TAGS = new Set(['ghcc-consent', 'cookie-consent', 'cookie-consent-link', 'ytd-consent-bump-renderer', 'ytd-consent-bump-v2-lightbox', 'ytm-consent-bump-renderer'])
 
 const CRUFT_ID = /^(?:onetrust-|CybotCookiebot|cookie-law-info|sp_message_container|qc-cmp2|truste-consent|consent_blackbar|didomi-|usercentrics-|iubenda-cs|osano-cm|ghcc$|global-cookie-message|moz-consent-banner|cookie-banner|cookieBanner|cc-banner|siteNotice$|div-gpt-ad|google_ads_|paywall$|paypal-button|dux-privacy|credential_picker_container)/i
 
@@ -194,6 +194,8 @@ export const CRUFT_SELECTOR = [
   '.g-recaptcha', '.grecaptcha-badge', '.h-captcha', '.cf-turnstile',
   '.StripeElement', '.paypal-buttons', '[id^="paypal-button"]',
   '#dux-privacy', '#credential_picker_container',
+  'ytd-consent-bump-renderer', 'ytd-consent-bump-v2-lightbox', 'ytm-consent-bump-renderer',
+  'div[class^="ytd-consent"]',
 ].join(',')
 
 export const CRUFT_CSS = `${CRUFT_SELECTOR}{display:none!important;visibility:hidden!important;pointer-events:none!important}.async-hide{opacity:1!important}`
@@ -277,7 +279,7 @@ function wallMarkup(name: string, attr: (name: string) => string | null): boolea
 /** True when this element is a consent banner, an ad slot, a payment, captcha or paywall overlay, or another overlay the page does not need. */
 export function isCruftMarkup(name: string, attr: (name: string) => string | null): boolean {
   const tag = name.toLowerCase()
-  if (CRUFT_TAGS.has(tag)) return true
+  if (CRUFT_TAGS.has(tag) || /^ytd-consent/i.test(tag) || /consent-bump/i.test(tag)) return true
   const id = attr('id') ?? ''
   if (id && CRUFT_ID.test(id)) return true
   const cls = attr('class') ?? ''

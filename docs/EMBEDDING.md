@@ -49,7 +49,7 @@ npm run build && node scripts/vendor-into.mjs ../my-app/vendor
 
 ## What happens in the room
 
-1. Someone runs `chronolog-browser share https://example.com` on their computer and types the code into the view.
+1. Someone runs `tendril share https://example.com` on their computer and types the code into the view.
 2. They choose **Record it** or **Do not record**. Members with write access join; in a public room they choose **Join in** first.
 3. Whoever shares has the page alone until they press **Show everyone**. The program on their computer keeps it from the others until then, and nothing of it goes into the log.
 4. The others' tabs open two streams to the hoster's tab, `app:browser` and `app:browser-bulk`. The page comes over those.
@@ -73,7 +73,7 @@ import { share } from 'chronolog-browser/companion';
 
 const shared = await share({
   url: 'https://example.com',
-  browser: { name: 'firefox', headless: true },   // optional: chrome, chromium, firefox or safari
+  browser: { name: 'firefox', headless: true },   // optional: chrome, chromium, firefox or safari. Headed is the default when a display exists; headless is turned away by more sites.
   keepIn: '/home/ada/.my-app/kept.json',   // optional: clean-ups and settings, for the next time
 });
 console.log(shared.code, shared.port);   // to enter in the view

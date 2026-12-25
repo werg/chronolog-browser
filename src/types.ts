@@ -9,13 +9,21 @@ export interface Anchor {
   text?: string
   /** Position below the nearest ancestor with an id, or below the body. */
   path: string
+  /** Enclosing link path or semantic cue for dynamic feeds and photo grids. */
+  href?: string
   /** Shadow host holding the element. */
   host?: Anchor
 }
 
-export type OpKind = 'click' | 'text' | 'check' | 'select' | 'key' | 'drag' | 'wheel' | 'back'
+export type OpKind = 'click' | 'text' | 'check' | 'select' | 'key' | 'drag' | 'wheel' | 'back' | 'media' | 'dnd'
 
 export type Px = 'corner' | 'middle'
+
+export interface MediaOp {
+  action: 'play' | 'pause' | 'seek'
+  time: number
+  rate?: number
+}
 
 /** One finished action, as it stands in the log. */
 export interface PageOp {
@@ -25,6 +33,8 @@ export interface PageOp {
   /** Which embedded document, as positions of iframes from the top; empty for the page itself. */
   frame?: number[]
   at?: Anchor | null
+  /** Drop target for `dnd`. */
+  to?: Anchor | null
   /** `text`: what replaced `cut` characters from `pos`. `select`: the value. */
   text?: string
   pos?: number
@@ -36,6 +46,12 @@ export interface PageOp {
   key?: string
   /** Modifier keys: Ctrl 1, Meta 2, Shift 4, Alt 8. */
   mods?: number
+  /** Mouse button for `click` (2 = right-click / context menu). */
+  button?: number
+  /** Click count for `click` (2 = double-click). */
+  clicks?: number
+  /** Media playback state change for `media`. */
+  media?: MediaOp
   /** `click`: where inside the element, 0..1, or in pixels as `px` says. */
   x?: number
   y?: number
@@ -46,6 +62,19 @@ export interface PageOp {
   seq?: number
   author?: string
   atMs?: number
+}
+
+export interface SharedTab {
+  id: string
+  url: string
+  title: string
+  active: boolean
+}
+
+export interface NavState {
+  tabs: SharedTab[]
+  canBack: boolean
+  canForward: boolean
 }
 
 /** Where someone points: a place in an element, 0..1 each way. On a canvas also its size, as maps keep their middle. */
@@ -64,8 +93,29 @@ export interface View {
   left: number
 }
 
-/** Something taken off the page for everyone. */
-export interface Hide { selector: string; /** What it said, for people. */ label: string; /** Device that did it. */ by: string }
+/** Something taken off or blurred on the page for everyone. */
+export interface Hide { selector: string; /** What it said, for people. */ label: string; /** Device that did it. */ by: string; /** 'hide' removes it from view; 'blur' keeps layout while redacting content. */ mode?: 'hide' | 'blur' }
+
+/** A bookmarked page/listing shared in the room's shortlist. */
+export interface PinnedItem {
+  id: string
+  url: string
+  title: string
+  note?: string
+  by: string
+  atMs: number
+  votes: string[]
+}
+
+/** A marked moment in a recorded session, for jumping straight to decisions on replay. */
+export interface MomentMark {
+  id: string
+  pageId: string
+  opSeq: number
+  label: string
+  by: string
+  atMs: number
+}
 
 /** Something that lies over the page. `text` is empty where it says nothing. */
 export interface Cover { text: string; cookies: boolean }
@@ -98,6 +148,10 @@ export interface BrowserSummary {
   page: PageRecord | null
   seats: Record<string, Seat>
   opSeq: number
+  /** Shared shortlist of pinned listings, flights, posts or albums. */
+  pins?: PinnedItem[]
+  /** Bookmarked moments in recorded sessions. */
+  marks?: MomentMark[]
   /** Not recorded: known only to the tabs taking part. */
   live?: boolean
 }

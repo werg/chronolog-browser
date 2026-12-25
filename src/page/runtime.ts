@@ -22,6 +22,8 @@ interface Start {
   frame: number[]
   /** No scripts but this one. */
   still?: boolean
+  /** Live Host DOM Mirror mode: static DOM patched from host, inputs forwarded to host. */
+  mirror?: boolean
   secretSelectors: string[]
 }
 interface Place { x: number; y: number; scrolls: Array<[Anchor, number, number]>; focus: Anchor | null; selection: [number, number] | null }
@@ -138,10 +140,10 @@ type Bag = Record<PropertyKey, any>
 
     // ---- Navigation ----
     /** `submission` carries a form's body. */
-    const open = (url: string, submission?: { method: string; type: string; body: ArrayBuffer }): void => {
+    const open = (url: string, submission?: { method: string; type: string; body: ArrayBuffer }, newTab = false): void => {
       if (!isWeb(url)) return
       if (op && !mine) return
-      post({ t: 'open', url, op, auto: !op, top: !frame.length, ...submission })
+      post({ t: 'open', url, op, auto: !op, top: !frame.length, ...(newTab ? { newTab: true } : {}), ...submission })
     }
     const sameDocument = (url: string): boolean => url.includes('#') && url.split('#')[0] === here.href.split('#')[0]
     interface Entry { url: string; state: unknown }
@@ -161,12 +163,12 @@ type Bag = Record<PropertyKey, any>
       const id = decodeURIComponent(here.hash.slice(1))
       if (id) (document.getElementById(id) ?? document.getElementsByName(id)[0])?.scrollIntoView()
     }
-    const go = (raw: unknown): void => {
+    const go = (raw: unknown, newTab = false): void => {
       const text = String(raw)
       if (/^javascript:/i.test(text)) return void (0, eval)(win.__cb_rw(decodeURIComponent(text.slice(11))))
       const url = absolute(text)
-      if (sameDocument(url)) toHash(url)
-      else open(url)
+      if (!newTab && sameDocument(url)) toHash(url)
+      else open(url, undefined, newTab)
     }
     const travel = (by: number): void => {
       if (!by) return open(here.href)
@@ -301,7 +303,7 @@ type Bag = Record<PropertyKey, any>
       if (node instanceof HTMLElement || node instanceof SVGElement) node.style.setProperty('display', 'none', 'important')
     }
     const wallUp = (): boolean => !!document.querySelector(WALL_SELECTOR)
-    const extraHides = new Set<string>()
+    const extraHides = new Map<string, 'hide' | 'blur'>()
     const unlockWall = (): void => {
       const html = document.documentElement
       const body = document.body
@@ -319,34 +321,53 @@ type Bag = Record<PropertyKey, any>
       const tag = node.tagName.toLowerCase()
       return tag === 'html' || tag === 'body' || tag === 'article' || tag === 'main' || node.getAttribute('role') === 'main'
     }
-    /** What was hidden for a selector, and how it was before. */
-    const taken = new Map<string, Map<Element, { hidden: boolean; display: string; priority: string }>>()
-    const hideSelector = (selector: string): void => {
+    /** What was hidden or blurred for a selector, and how it was before. */
+    const taken = new Map<string, Map<Element, { hidden: boolean; display: string; priority: string; filter: string; filterPriority: string }>>()
+    const hideSelector = (selector: string, mode: 'hide' | 'blur'): void => {
       let known = taken.get(selector)
       if (!known) taken.set(selector, known = new Map())
       try {
         for (const node of document.querySelectorAll(selector)) {
           if (contentRoot(node)) continue
           const style = node instanceof HTMLElement || node instanceof SVGElement ? node.style : null
-          if (!known.has(node)) known.set(node, { hidden: node.hasAttribute('hidden'), display: style?.getPropertyValue('display') ?? '', priority: style?.getPropertyPriority('display') ?? '' })
-          node.setAttribute('hidden', '')
-          style?.setProperty('display', 'none', 'important')
+          if (!known.has(node)) {
+            known.set(node, {
+              hidden: node.hasAttribute('hidden'),
+              display: style?.getPropertyValue('display') ?? '',
+              priority: style?.getPropertyPriority('display') ?? '',
+              filter: style?.getPropertyValue('filter') ?? '',
+              filterPriority: style?.getPropertyPriority('filter') ?? '',
+            })
+          }
+          if (mode === 'blur') {
+            style?.setProperty('filter', 'blur(12px)', 'important')
+          } else {
+            node.setAttribute('hidden', '')
+            style?.setProperty('display', 'none', 'important')
+          }
         }
       } catch { /* not a selector this browser reads */ }
     }
-    const setHides = (selectors: string[]): void => {
-      for (const old of extraHides) {
-        if (selectors.includes(old)) continue
+    const setHides = (items: Array<string | { selector: string; mode?: 'hide' | 'blur' }>): void => {
+      const next = new Map<string, 'hide' | 'blur'>()
+      for (const item of items) {
+        if (typeof item === 'string') next.set(item, 'hide')
+        else if (item?.selector) next.set(item.selector, item.mode === 'blur' ? 'blur' : 'hide')
+      }
+      for (const [old, oldMode] of extraHides) {
+        if (next.get(old) === oldMode) continue
         extraHides.delete(old)
         for (const [node, was] of taken.get(old) ?? []) {
           if (!was.hidden) node.removeAttribute('hidden')
           const { style } = node as HTMLElement
           if (was.display) style.setProperty('display', was.display, was.priority)
           else style.removeProperty('display')
+          if (was.filter) style.setProperty('filter', was.filter, was.filterPriority)
+          else style.removeProperty('filter')
         }
         taken.delete(old)
       }
-      for (const selector of selectors) extraHides.add(selector)
+      for (const [selector, mode] of next) extraHides.set(selector, mode)
       if (!extraHides.size) document.getElementById('cb-hide')?.remove()
       applyHides()
       look()
@@ -359,28 +380,52 @@ type Bag = Record<PropertyKey, any>
         style.id = 'cb-hide'
         ;(document.head || document.documentElement)?.append(style)
       }
-      const rules = [...extraHides].map(s => `${s}:not(html):not(body):not(article):not(main):not([role="main"]){display:none!important;visibility:hidden!important;pointer-events:none!important}`).join('')
+      const rules = [...extraHides].map(([s, mode]) => mode === 'blur'
+        ? `${s}:not(html):not(body):not(article):not(main):not([role="main"]){filter:blur(12px)!important;user-select:none!important}`
+        : `${s}:not(html):not(body):not(article):not(main):not([role="main"]){display:none!important;visibility:hidden!important;pointer-events:none!important}`).join('')
       // This runs whenever something is added to the page, and must not add anything itself.
       if (style.textContent !== rules) style.textContent = rules
-      for (const selector of extraHides) hideSelector(selector)
+      for (const [selector, mode] of extraHides) hideSelector(selector, mode)
       unlockWall()
     }
-    const leftoverUp = (): boolean => extraHides.size > 0 && [...extraHides].some(selector => {
+    const leftoverUp = (): boolean => extraHides.size > 0 && [...extraHides].some(([selector, mode]) => {
+      if (mode === 'blur') return false
       try { return [...document.querySelectorAll(selector)].some(node => !contentRoot(node)) } catch { return false }
     })
     const hideCruft = (root: ParentNode): void => {
       if (root instanceof Element) hideOne(root)
       for (const node of root.querySelectorAll(CRUFT_SELECTOR)) hideOne(node)
+      hideLeftoverWalls()
+    }
+    /** A signup wall over a page that already has its public content. A page that is only the wall stays. */
+    const hideLeftoverWalls = (): void => {
+      if (!document.body) return
+      const pageWords = ((document.body.innerText || '').replace(/\s+/g, ' ').trim())
+      if (pageWords.length < 400) return
+      const wallWords = /(?:create (?:an )?account|sign up|explore the app|already have an account|log in to (?:continue|see|watch)|join (?:reddit|tiktok)|don'?t have an account)/i
+      for (const node of document.querySelectorAll('dialog,[role="dialog"],[aria-modal="true"]')) {
+        if (!(node instanceof HTMLElement) || contentRoot(node)) continue
+        const text = (node.innerText || '').replace(/\s+/g, ' ')
+        if (!wallWords.test(text)) continue
+        if (aboutCookies(text) && !/create (?:an )?account|explore the app/i.test(text)) continue
+        node.setAttribute('hidden', '')
+        node.style.setProperty('display', 'none', 'important')
+      }
+      unlockWall()
     }
     const keepScroll = (event: Event): void => { if (wallUp() || leftoverUp()) event.stopImmediatePropagation() }
-    /** What lies over the page. */
+    /** What lies over the page. A full walk with getComputedStyle freezes a large listing. */
     const coverings = (): Array<{ selector: string; text: string }> => {
       const leftovers: Array<{ selector: string; text: string }> = []
       const seen = new Set<string>()
       const layers = new Set<Element>()
       const vw = Math.max(1, window.innerWidth)
       const vh = Math.max(1, window.innerHeight)
-      for (const el of document.body.querySelectorAll('*')) {
+      const candidates = new Set<Element>()
+      for (const el of document.body.children) candidates.add(el)
+      for (const el of document.body.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[popover],[style*="position:fixed"],[style*="position: fixed"],[style*="position:sticky"],[style*="position: sticky"]')) candidates.add(el)
+      for (const el of document.body.querySelectorAll('[id*="overlay" i],[id*="modal" i],[id*="banner" i],[id*="popup" i],[id*="cookie" i],[id*="consent" i],[id*="gate" i],[class*="overlay" i],[class*="modal" i],[class*="banner" i],[class*="popup" i],[class*="cookie" i],[class*="consent" i],[class*="gate" i]')) candidates.add(el)
+      for (const el of candidates) {
         if (leftovers.length >= 8) break
         if (!(el instanceof HTMLElement) || contentRoot(el)) continue
         const st = getComputedStyle(el)
@@ -1009,7 +1054,7 @@ type Bag = Record<PropertyKey, any>
     const quota = { estimate: () => Promise.resolve({ usage: 0, quota: 1e9 }), persist: () => Promise.resolve(false), persisted: () => Promise.resolve(false), getDirectory: () => Promise.reject(new DOMException('Storage directory access is denied.', 'SecurityError')) }
     Object.defineProperty(Navigator.prototype, 'storage', { configurable: true, get: () => quota })
     window.open = (url?: string | URL): Window | null => {
-      if (url) open(absolute(url))
+      if (url) open(absolute(url), undefined, true)
       return null
     }
     // Dialogs would stop one copy while the others go on.
@@ -1026,10 +1071,13 @@ type Bag = Record<PropertyKey, any>
     const setNow = (el: Element, name: string, value: string): void => apply(realSet, el, [name, value])
     let inOrder: Promise<unknown> = Promise.resolve()
 
+    /** Scripts whose local copy was already asked for. A miss must not ask again. */
+    const triedScripts = new WeakMap<HTMLScriptElement, string>()
     /** Points a script or stylesheet at its local copy once that is here. */
     function bring(el: HTMLScriptElement | HTMLLinkElement, name: 'src' | 'href', raw: string): void {
       const url = absolute(raw)
       remember(el, name, raw)
+      if (el instanceof HTMLScriptElement) triedScripts.set(el, raw)
       if (isWeb(url)) setNow(el, 'data-cb-url', url)
       const isScript = el instanceof HTMLScriptElement
       if (isScript && cruftUrl(url)) {
@@ -1110,15 +1158,107 @@ type Bag = Record<PropertyKey, any>
       })
     }
     let writing = false
+    let settling = start.html.includes('data-cb-settled')
+    let settleReady = (): void => {}
+    const settlingDone = settling ? new Promise<void>(resolve => { settleReady = resolve }) : Promise.resolve()
+    const endSettling = (): void => { settling = false; settleReady() }
+    const settledIds = new Set<string>()
+    const rememberIds = (node: Node): void => {
+      if (node instanceof Element) {
+        if (node.id) settledIds.add(node.id)
+        for (const el of node.querySelectorAll('[id]')) if (el.id) settledIds.add(el.id)
+      } else if (node instanceof Document || node instanceof DocumentFragment) {
+        for (const el of node.querySelectorAll('[id]')) if (el.id) settledIds.add(el.id)
+      }
+    }
+    const realReplaceChild = Node.prototype.replaceChild
+    const settledNode = (node: Node): boolean => node instanceof Element
+      ? Boolean(node.id && settledIds.has(node.id))
+      : node instanceof DocumentFragment && [...node.querySelectorAll('[id]')].some(el => settledIds.has(el.id))
+    /** Same settled node, without writing out a large tree: that freezes a page of thousands of cards. */
+    const alike = (a: Element, b: Element): boolean => {
+      if (a.localName !== b.localName || a.id !== b.id || a.className !== b.className) return false
+      if (a.childElementCount !== b.childElementCount || a.attributes.length !== b.attributes.length) return false
+      if (!a.childElementCount && a.textContent !== b.textContent) return false
+      if (a.childElementCount > 12) return a.textContent === b.textContent
+      const left = a.outerHTML
+      return left.length > 4000 ? a.textContent === b.textContent : left === b.outerHTML
+    }
+    /** A startup script that rebuilds what the settled DOM already has must keep the node it created. */
+    const stoodIn = (parent: Node, node: Node): boolean => {
+      if (!settling && !settledNode(node)) return false
+      if (node instanceof DocumentFragment) {
+        for (const child of [...node.childNodes]) if (stoodIn(parent, child) && child.parentNode === node) node.removeChild(child)
+        return !node.childNodes.length
+      }
+      if (!(node instanceof Element) || node === document.documentElement || node === document.body || node === document.head) return false
+      prepareNode(node)
+      const put = (had: Element): boolean => {
+        if (!had.parentNode || had === node) return false
+        apply(realReplaceChild, had.parentNode, [node, had])
+        rememberIds(node)
+        return true
+      }
+      if (node.id) {
+        const had = document.getElementById(node.id)
+        if (had && had !== node) {
+          // Same place: keep the node the script just made, so its handlers stay live.
+          if (had.parentNode === parent) return put(had)
+          // A remount is putting this id somewhere else. The settled twin must not stay behind.
+          had.remove()
+        }
+      }
+      if (!settling) return false
+      if (parent instanceof Element || parent instanceof DocumentFragment) {
+        const kids = parent.children
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const child = kids[i]!
+          if (child !== node && alike(child, node)) return put(child)
+        }
+      }
+      return false
+    }
     const realWrite = Document.prototype.write
     const realWriteln = Document.prototype.writeln
+    const insertWritten = (doc: Document, html: string): void => {
+      const current = doc.currentScript
+      const parent = current?.parentNode ?? doc.body ?? doc.documentElement
+      const marker = current ? current.nextSibling : null
+      const tpl = doc.createElement('template')
+      tpl.innerHTML = html
+      const inserted: Node[] = []
+      while (tpl.content.firstChild) {
+        const node = tpl.content.firstChild
+        if (stoodIn(parent, node)) {
+          if (node.parentNode === tpl.content) tpl.content.removeChild(node)
+          continue
+        }
+        parent.insertBefore(node, marker)
+        if (settling) rememberIds(node)
+        inserted.push(node)
+      }
+      for (const node of inserted) {
+        const scripts = node instanceof HTMLScriptElement ? [node] : node instanceof Element ? [...node.querySelectorAll('script')] : []
+        for (const old of scripts) {
+          const next = doc.createElement('script')
+          for (const { name, value } of [...old.attributes]) next.setAttribute(name, value)
+          next.text = old.text
+          old.replaceWith(next)
+        }
+      }
+    }
     Document.prototype.write = function (...parts: string[]): void {
       if (writing) return apply(realWrite, this, parts)
-      apply(realWrite, this, [written(parts)])
+      const html = written(parts)
+      // After the settled DOM is in place, a script that writes must not open the document again.
+      if (this.readyState !== 'loading') return insertWritten(this, html)
+      apply(realWrite, this, [html])
     }
     Document.prototype.writeln = function (...parts: string[]): void {
       if (writing) return apply(realWriteln, this, parts)
-      apply(realWrite, this, [written(parts) + '\n'])
+      const html = written(parts) + '\n'
+      if (this.readyState !== 'loading') return insertWritten(this, html)
+      apply(realWrite, this, [html])
     }
     Object.defineProperty(Node.prototype, 'textContent', {
       ...realText,
@@ -1131,7 +1271,10 @@ type Bag = Record<PropertyKey, any>
     Object.defineProperty(Element.prototype, 'innerHTML', {
       ...realHtml,
       set(this: Element, value: unknown) {
-        apply(realHtml.set!, this, [value])
+        const html = value == null ? '' : String(value)
+        // The settled DOM already has what a startup script writes again.
+        if (settling && apply(realHtml.get!, this, []) === html) return
+        apply(realHtml.set!, this, [html])
         if (this instanceof HTMLScriptElement) rewriteScript(this)
       },
     })
@@ -1145,21 +1288,42 @@ type Bag = Record<PropertyKey, any>
         },
       })
     }
-    const insert = <T extends (...args: any[]) => any>(real: T): T =>
+    const insert = <T extends (...args: any[]) => any>(real: T, guard = false): T =>
       function (this: Node, ...args: any[]) {
+        if (guard && (settling || args.some(arg => arg instanceof Node && settledNode(arg)))) {
+          const nodes = args.filter((arg): arg is Node => arg instanceof Node)
+          const fresh = nodes.filter(node => !stoodIn(this, node))
+          if (nodes.length && !fresh.length) return nodes[0]
+          args = [...fresh, ...args.filter(arg => !(arg instanceof Node))]
+        }
         for (const arg of args) if (arg instanceof Node) prepareNode(arg)
         if (this instanceof HTMLScriptElement) rewriteScript(this)
-        return apply(real, this, args)
+        const result = apply(real, this, args)
+        if (settling) for (const arg of args) if (arg instanceof Node) rememberIds(arg)
+        return result
       } as T
-    Node.prototype.appendChild = insert(Node.prototype.appendChild)
-    Node.prototype.insertBefore = insert(Node.prototype.insertBefore)
+    Node.prototype.appendChild = insert(Node.prototype.appendChild, true)
+    Node.prototype.insertBefore = insert(Node.prototype.insertBefore, true)
     Node.prototype.replaceChild = insert(Node.prototype.replaceChild)
-    Element.prototype.append = insert(Element.prototype.append)
-    Element.prototype.prepend = insert(Element.prototype.prepend)
+    Element.prototype.append = insert(Element.prototype.append, true)
+    Element.prototype.prepend = insert(Element.prototype.prepend, true)
     Element.prototype.replaceChildren = insert(Element.prototype.replaceChildren)
     Element.prototype.before = insert(Element.prototype.before)
     Element.prototype.after = insert(Element.prototype.after)
     Element.prototype.replaceWith = insert(Element.prototype.replaceWith)
+    const realAdjacent = Element.prototype.insertAdjacentHTML
+    Element.prototype.insertAdjacentHTML = function (position: InsertPosition, text: string): void {
+      if (!settling && !/id\s*=/.test(text)) return realAdjacent.call(this, position, text)
+      const box = document.createElement('template')
+      box.innerHTML = text
+      const parent = position === 'beforebegin' || position === 'afterend' ? this.parentNode : this
+      if (parent) for (const node of [...box.content.childNodes]) if (stoodIn(parent, node) && node.parentNode === box.content) box.content.removeChild(node)
+      const kept = [...box.content.childNodes]
+      if (kept.length) {
+        realAdjacent.call(this, position, box.innerHTML)
+        for (const node of kept) rememberIds(node)
+      }
+    }
 
     const near = new IntersectionObserver(seen => {
       for (const { target, isIntersecting } of seen) {
@@ -1169,8 +1333,30 @@ type Bag = Record<PropertyKey, any>
       }
     }, { rootMargin: '600px' })
     const waitingImages = new WeakSet<Element>()
+    const pageAddress = (): string => here.href.split('#')[0]
+    /** An empty src becomes the page address. That is not a picture. */
+    const pictureUrl = (raw: unknown): string => {
+      if (raw == null || raw === '') return ''
+      const abs = absolute(raw)
+      if (!isWeb(abs)) return ''
+      const bare = abs.split('#')[0]
+      return bare === pageAddress() || abs === here.href ? '' : abs
+    }
+    const fromSrcset = (set: string | null): string => {
+      if (!set) return ''
+      for (const part of set.split(',')) {
+        const url = pictureUrl(part.trim().split(/\s+/)[0])
+        if (url) return url
+      }
+      return ''
+    }
     /** Where the picture is that the browser picked. It gives an address without a scheme as it was written. */
-    const pictured = (img: HTMLImageElement): string => absolute(img.currentSrc || (kept(img, 'src') ?? apply(realGet, img, ['src']) as string | null ?? ''))
+    const pictured = (img: HTMLImageElement): string =>
+      pictureUrl(img.currentSrc)
+      || pictureUrl(kept(img, 'src') ?? apply(realGet, img, ['src']))
+      || pictureUrl(img.getAttribute('data-src') ?? img.getAttribute('data-thumb') ?? img.getAttribute('data-original') ?? img.getAttribute('data-lazy-src'))
+      || fromSrcset(apply(realGet, img, ['srcset']) as string | null)
+      || fromSrcset(img.getAttribute('data-srcset'))
     const showImage = (img: HTMLImageElement): void => {
       waitingImages.add(img)
       if (img.isConnected && img.getClientRects().length) near.observe(img)
@@ -1179,7 +1365,7 @@ type Bag = Record<PropertyKey, any>
     }
     async function fill(img: HTMLImageElement): Promise<void> {
       const set = apply(realGet, img, ['srcset']) as string | null
-      const wanted = isWeb(absolute(img.currentSrc || 'blob:')) ? pictured(img) : absolute(kept(img, 'src') ?? apply(realGet, img, ['src']) ?? '')
+      const wanted = pictured(img)
       if (!isWeb(wanted)) return
       const found = await asset(wanted, 'raw')
       if (!found) {
@@ -1201,7 +1387,25 @@ type Bag = Record<PropertyKey, any>
 
     const media = async (el: Element, name: string, url: string): Promise<void> => {
       remember(el, name, url)
-      const found = await asset(url, 'raw')
+      let found = await asset(url, 'raw')
+      // Fallback for large >48MB videos: progressive byte-range fetch for the first playable segments.
+      if (!found && name === 'src' && (el instanceof HTMLMediaElement || el instanceof HTMLSourceElement)) {
+        try {
+          const chunks: Uint8Array[] = []
+          const CHUNK = 2 * 1024 * 1024
+          let mime = el instanceof HTMLVideoElement ? 'video/mp4' : 'audio/mpeg'
+          for (let start = 0; start < 24 * 1024 * 1024; start += CHUNK) {
+            const res = await (win.fetch as typeof fetch)(url, { headers: { range: `bytes=${start}-${start + CHUNK - 1}` } })
+            if (res.status !== 206 && res.status !== 200) break
+            mime = res.headers.get('content-type') || mime
+            const buf = new Uint8Array(await res.arrayBuffer())
+            if (!buf.length) break
+            chunks.push(buf)
+            if (res.status === 200 || buf.length < CHUNK) break
+          }
+          if (chunks.length) found = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: mime }))
+        } catch { /* unavailable */ }
+      }
       if (!found || kept(el, name) !== url) return
       setNow(el, name, found)
       if (el instanceof HTMLSourceElement && el.parentElement instanceof HTMLMediaElement) el.parentElement.load()
@@ -1215,11 +1419,10 @@ type Bag = Record<PropertyKey, any>
       if (el instanceof HTMLLinkElement) return name === 'href' && isWeb(absolute(value)) && (bring(el, 'href', value), true)
       if (el instanceof HTMLImageElement && name === 'src') {
         remember(el, 'src', value)
-        if (!isWeb(absolute(value))) return false
         waitingImages.add(el)
-        // The page often adds the image, or its srcset, right after.
+        // The page often adds the image, or its srcset, right after. An empty src is the page address.
         realSetTimeout(() => { if (kept(el, 'src') === value) showImage(el) }, 0)
-        return true
+        return Boolean(pictureUrl(value) || fromSrcset(apply(realGet, el, ['srcset']) as string | null))
       }
       if (el instanceof HTMLIFrameElement && (name === 'src' || name === 'srcdoc')) {
         remember(el, name, value)
@@ -1525,6 +1728,8 @@ type Bag = Record<PropertyKey, any>
       if (el instanceof HTMLScriptElement) {
         const raw = kept(el, 'src') ?? apply(realGet, el, ['data-cb-url']) as string | null ?? apply(realGet, el, ['src']) as string | null
         if (raw && isWeb(absolute(raw)) && !(apply(realGet, el, ['src']) as string | null)?.startsWith('blob:')) {
+          // bring() already tried this address. Asking again on the error it raises never ends.
+          if (triedScripts.get(el) === raw) return
           event.stopImmediatePropagation()
           bring(el, 'src', raw)
         }
@@ -1577,7 +1782,7 @@ type Bag = Record<PropertyKey, any>
           if (!embedded.has(el) && !(src && cruftUrl(absolute(src)))) embed(el)
         } else if (el instanceof HTMLImageElement) {
           // It was refused before it was in the page, where nobody hears of that.
-          if (el.complete && !el.naturalWidth && !waitingImages.has(el) && el.currentSrc && isWeb(pictured(el))) showImage(el)
+          if (!waitingImages.has(el) && !(el.complete && el.naturalWidth) && pictured(el)) showImage(el)
         } else if (el instanceof HTMLLinkElement) {
           const href = apply(realGet, el, ['href']) as string | null
           if (href && isWeb(absolute(href)) && !kept(el, 'href')) bring(el, 'href', href)
@@ -1619,6 +1824,18 @@ type Bag = Record<PropertyKey, any>
     const label = (el: Element): string => (el instanceof HTMLInputElement || (el as HTMLElement).isContentEditable || secret(el) || el.querySelector(secretText) ? '' : (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 40))
     const GENERATED = /^(?::r|radix-|headlessui-|react-|ember\d|mui-)|\d{4,}/
 
+    const hrefCue = (el: Element): string | undefined => {
+      const link = el instanceof HTMLAnchorElement ? el : el.closest('a[href]')
+      if (!link) return undefined
+      const raw = apply(realGet, link, ['href']) as string | null
+      if (!raw || raw === '#' || raw === '/' || /^javascript:/i.test(raw)) return undefined
+      try {
+        const u = new URL(raw, baseOf())
+        const path = `${u.pathname}${u.search}`
+        return path.length > 1 && path.length <= 140 ? path : undefined
+      } catch { return undefined }
+    }
+
     /** `bare`: without any of the page's words, for what is said all the time. */
     function anchorOf(el: Element, bare = false): Anchor {
       const root = el.getRootNode()
@@ -1638,6 +1855,10 @@ type Bag = Record<PropertyKey, any>
       if (el.id && !GENERATED.test(el.id)) a.id = el.id
       if (attr('data-testid')) a.testId = attr('data-testid')!
       if (inShadow) a.host = anchorOf(root.host, bare)
+      if (!a.id && !a.testId) {
+        const cue = hrefCue(el)
+        if (cue) a.href = cue
+      }
       if (bare) return a
       if (attr('name')) a.name = attr('name')!
       if (attr('aria-label') && !secret(el)) a.label = attr('aria-label')!.slice(0, 80)
@@ -1664,7 +1885,15 @@ type Bag = Record<PropertyKey, any>
       }
       let there: Element | null = null
       try { there = scope.querySelector(a.path) } catch { /* not a path this browser reads */ }
-      if (there && there.localName === a.tag && (!a.text || label(there) === a.text)) return there
+      if (there && there.localName === a.tag && (!a.text || label(there) === a.text) && (!a.href || hrefCue(there) === a.href)) return there
+      if (a.href) {
+        const link = unique(`a[href$="${CSS.escape(a.href)}"]`)
+        if (link) {
+          if (link.localName === a.tag) return link
+          const inside = link.querySelector(tag)
+          if (inside) return inside
+        }
+      }
       if (a.label) {
         const el = unique(`${tag}[aria-label="${CSS.escape(a.label)}"]`)
         if (el) return el
@@ -1735,13 +1964,15 @@ type Bag = Record<PropertyKey, any>
     /** Watching only: the page scrolls, and nothing else happens to it. */
     let may = { act: true, secrets: true, refuse: false }
 
-    // ---- Pointing at something that should go ----
+    // ---- Pointing at something that should go (or be blurred) ----
     let picking = false
+    let pickMode: 'hide' | 'blur' = 'hide'
     /** When someone last did something here, other than what is repeated from before. */
     let actedAt = -Infinity
     let picked: Element | null = null
-    const pick = (on: boolean): void => {
+    const pick = (on: boolean, mode: 'hide' | 'blur' = 'hide'): void => {
       picking = on
+      pickMode = mode
       picked = null
       if (!on) post({ t: 'picking', box: null })
     }
@@ -1774,7 +2005,7 @@ type Bag = Record<PropertyKey, any>
         post({ t: 'picking', box: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null })
       } else if (event.type === 'click' && picked) {
         const label = ((picked as HTMLElement).innerText || picked.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80)
-        post({ t: 'picked', selector: selectorOf(picked), label })
+        post({ t: 'picked', selector: selectorOf(picked), label, mode: pickMode })
         pick(false)
       }
     }
@@ -1789,15 +2020,31 @@ type Bag = Record<PropertyKey, any>
       }
       return { lines: [...lines], over: coverings().map(c => c.text).filter(Boolean) }
     }
+    let spotlightMode = false
+    let spotlightClick = false
+    let warnedWatching = false
     const onAny = (event: Event): void => {
       if (picking && event.isTrusted) return onPick(event)
       if (event.type === 'pointermove') return
       if (event.isTrusted) actedAt = performance.now()
+      // Non-destructive spotlight ping: Alt+Click (or Spotlight toggle) highlights without clicking.
+      if (event.isTrusted && (spotlightMode || (event instanceof MouseEvent && event.altKey && (event.type === 'pointerdown' || event.type === 'mousedown' || event.type === 'click')) || (spotlightClick && /^(?:pointerup|mouseup|click)$/.test(event.type)))) {
+        if (event.type === 'pointerdown') spotlightClick = true
+        if (event.type === 'click') spotlightClick = false
+        if (/^(?:pointerdown|pointerup|mousedown|mouseup|click)$/.test(event.type)) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          return
+        }
+      }
       if (may.act || replaying || !event.isTrusted) return
       if (event instanceof KeyboardEvent && /^(?:Arrow|Page|Home|End|Tab)/.test(event.key)) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      if (event.type === 'click') post({ t: 'watching' })
+      if (event.type === 'click' && !warnedWatching) {
+        warnedWatching = true
+        post({ t: 'watching' })
+      }
     }
     const onBeforeInput = (event: Event): void => {
       if (replaying || !event.isTrusted) return
@@ -1991,21 +2238,21 @@ type Bag = Record<PropertyKey, any>
     let pointedAt: Anchor | null = null
     let pointer: { x: number; y: number } | null = null
     let pointing = 0
-    const tellPointer = (down = false): void => {
+    const tellPointer = (down = false, ping = false): void => {
       realClearTimeout(pointing)
       pointing = 0
       if (!pointer || !pointed?.isConnected) return
       const { box: r } = placeOf(pointed)
       if (!r.width || !r.height) return
       const p: Pointer = { at: pointedAt ??= anchorOf(pointed, true), x: part((pointer.x - r.left) / r.width), y: part((pointer.y - r.top) / r.height), ...(pointed instanceof HTMLCanvasElement ? { w: Math.round(r.width), h: Math.round(r.height) } : {}) }
-      post({ t: 'here', p, ...(down ? { down } : {}) })
+      post({ t: 'here', p, ...(down ? { down } : {}), ...(ping ? { ping } : {}) })
     }
     const onPoint = (e: PointerEvent): void => {
       if (!isTop || replaying || !e.isTrusted) return
       const el = targetOf(e)
       if (el !== pointed) { pointed = el; pointedAt = null }
       pointer = { x: e.clientX, y: e.clientY }
-      if (e.type === 'pointerdown') return tellPointer(true)
+      if (e.type === 'pointerdown') return tellPointer(true, !may.act || spotlightMode || e.altKey)
       pointing ||= realSetTimeout(tellPointer, OFTEN_MS) as unknown as number
     }
     const onPointAway = (e: PointerEvent): void => {
@@ -2021,13 +2268,20 @@ type Bag = Record<PropertyKey, any>
     let plotting = 0
     const plot = (): void => {
       plotting = 0
-      const spots: Array<{ who: string; x: number; y: number }> = []
+      const spots: Array<{ who: string; x: number; y: number; off?: 'top' | 'bottom' | 'left' | 'right' }> = []
+      const vw = Math.max(1, innerWidth)
+      const vh = Math.max(1, innerHeight)
       for (const [who, p] of others) {
         try { if (!p.el?.isConnected) p.el = find(p.at) } catch { p.el = null }
         const r = p.el && placeOf(p.el).box
         if (!r?.width || !r.height) continue
         const middle = p.w && p.h && p.el instanceof HTMLCanvasElement
-        spots.push({ who, x: middle ? r.left + r.width / 2 + (p.x - 0.5) * p.w! : r.left + p.x * r.width, y: middle ? r.top + r.height / 2 + (p.y - 0.5) * p.h! : r.top + p.y * r.height })
+        const rawX = middle ? r.left + r.width / 2 + (p.x - 0.5) * p.w! : r.left + p.x * r.width
+        const rawY = middle ? r.top + r.height / 2 + (p.y - 0.5) * p.h! : r.top + p.y * r.height
+        const off = rawY < -8 ? 'top' : rawY > vh + 8 ? 'bottom' : rawX < -8 ? 'left' : rawX > vw + 8 ? 'right' : undefined
+        const x = off ? Math.min(vw - 24, Math.max(12, rawX)) : rawX
+        const y = off ? Math.min(vh - 28, Math.max(12, rawY)) : rawY
+        spots.push({ who, x, y, ...(off ? { off } : {}) })
       }
       post({ t: 'spots', spots })
     }
@@ -2117,6 +2371,7 @@ type Bag = Record<PropertyKey, any>
       for (let at: Element | null = el; at; at = at.parentElement ?? (at.getRootNode() as ShadowRoot).host ?? null) if (names.some(n => (at as HTMLElement)[n])) return at
       return names.some(n => document[n] || window[n]) ? document.documentElement : null
     }
+    const modsOf = (e: MouseEvent | KeyboardEvent): number => (e.ctrlKey ? 1 : 0) | (e.metaKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.altKey ? 8 : 0)
     const onClick = (event: Event): void => {
       if (replaying || !event.isTrusted) return
       const e = event as MouseEvent
@@ -2127,7 +2382,32 @@ type Bag = Record<PropertyKey, any>
       // Boxes and lists report their new state instead; the click on a label is repeated by the browser on its field.
       const field = el.closest('label')?.control ?? el
       if (isBox(field) || field instanceof HTMLSelectElement || el instanceof HTMLOptionElement) return
-      if (el instanceof HTMLInputElement && el.type === 'file') return
+      if (field instanceof HTMLInputElement && field.type === 'file') {
+        if (!may.secrets) {
+          e.preventDefault()
+          post({ t: 'file-refused' })
+        } else {
+          // Let guests know the hoster's OS file picker is open.
+          post({ t: 'file-picking', on: true })
+          const done = (): void => {
+            field.removeEventListener('change', done)
+            field.removeEventListener('cancel', done)
+            window.removeEventListener('focus', onFocus)
+            post({ t: 'file-picking', on: false })
+          }
+          const onFocus = (): void => { realSetTimeout(done, 300) }
+          field.addEventListener('change', done, { once: true })
+          field.addEventListener('cancel', done, { once: true })
+          window.addEventListener('focus', onFocus, { once: true })
+        }
+        return
+      }
+      if (start.mirror) {
+        if (!may.act) return
+        e.preventDefault()
+        post({ t: 'mirror-input', input: { kind: e.detail === 2 ? 'dblclick' : 'click', x: Math.round(e.clientX), y: Math.round(e.clientY), mods: modsOf(e) } })
+        return
+      }
       const acts = el.closest(ACTS)
       const opId = newId()
       causes(opId)
@@ -2135,12 +2415,129 @@ type Bag = Record<PropertyKey, any>
       const at = anchorOf(target)
       const { box, px } = placeOf(target)
       const [x, y] = spotIn(e, box, px)
+      const mods = modsOf(e)
+      const clicks = e.detail === 2 ? 2 : undefined
       // From the keyboard a click has no place.
-      const tell = (): void => say('op', { opId, kind: 'click', at, ...(e.detail ? { x, y, ...(px ? { px } : {}) } : {}) })
+      const tell = (): void => say('op', { opId, kind: 'click', at, ...(e.detail ? { x, y, ...(px ? { px } : {}) } : {}), ...(mods ? { mods } : {}), ...(clicks ? { clicks } : {}) })
       if (acts || clickHandlers || handled(el, 'onclick', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup')) return tell()
       // A click on bare text matters only if something came of it.
       const seen = changes
       realSetTimeout(() => { if (changes !== seen) tell() }, 60)
+    }
+    const onContextMenu = (event: Event): void => {
+      if (replaying || !event.isTrusted || !may.act) return
+      const e = event as MouseEvent
+      if (start.mirror) {
+        e.preventDefault()
+        post({ t: 'mirror-input', input: { kind: 'contextmenu', x: Math.round(e.clientX), y: Math.round(e.clientY), mods: modsOf(e) } })
+        return
+      }
+      const el = targetOf(e)
+      if (!el) return
+      finish()
+      const opId = newId()
+      causes(opId)
+      const target = isMap(el) && inPixels(el.getBoundingClientRect()) ? surfaceOf(el) : el
+      const at = anchorOf(target)
+      const { box, px } = placeOf(target)
+      const [x, y] = spotIn(e, box, px)
+      const mods = modsOf(e)
+      say('op', { opId, kind: 'click', at, button: 2, x, y, ...(px ? { px } : {}), ...(mods ? { mods } : {}) })
+    }
+    // ---- HTML5 Drag-and-Drop (photo albums, kanban cards, itinerary sorting) ----
+    let dndSource: { at: Anchor; text: string } | null = null
+    const onDragStart = (event: Event): void => {
+      if (replaying || !event.isTrusted || !may.act) return
+      const e = event as DragEvent
+      const el = targetOf(e)
+      if (!el) return
+      const text = e.dataTransfer?.getData('text/plain') || ''
+      dndSource = { at: anchorOf(el), text }
+    }
+    const onDrop = (event: Event): void => {
+      const src = dndSource
+      dndSource = null
+      if (!src || replaying || !event.isTrusted || !may.act) return
+      const e = event as DragEvent
+      const el = targetOf(e)
+      if (!el) return
+      const opId = newId()
+      causes(opId)
+      const text = src.text || e.dataTransfer?.getData('text/plain') || ''
+      say('op', { opId, kind: 'dnd', at: src.at, to: anchorOf(el), ...(text ? { text: text.slice(0, 500) } : {}) })
+    }
+    // ---- Synced video & audio playback + local page mute ----
+    let pageMuted = false
+    const wasMuted = new WeakMap<HTMLMediaElement, boolean>()
+    const syncMute = (el: HTMLMediaElement): void => {
+      if (pageMuted) {
+        if (!wasMuted.has(el)) wasMuted.set(el, el.muted)
+        el.muted = true
+      } else if (wasMuted.has(el)) {
+        el.muted = wasMuted.get(el)!
+        wasMuted.delete(el)
+      }
+    }
+    const setMuted = (on: boolean): void => {
+      pageMuted = on
+      for (const el of document.querySelectorAll<HTMLMediaElement>('video,audio')) syncMute(el)
+    }
+    // ---- Shared Text Highlighting (opt-in: normal selection stays private) ----
+    const onSelectUp = (event: Event): void => {
+      if (!isTop || replaying || !event.isTrusted) return
+      realSetTimeout(() => {
+        const sel = getSelection()
+        const text = sel && !sel.isCollapsed ? sel.toString().replace(/\s+/g, ' ').trim() : ''
+        if (text.length < 3) return post({ t: 'selected', quote: '' })
+        const node = sel!.anchorNode
+        const el = node instanceof Element ? node : node?.parentElement
+        if (!el || secret(el)) return post({ t: 'selected', quote: '' })
+        post({ t: 'selected', quote: text.slice(0, 160), at: anchorOf(el) })
+      }, 20)
+    }
+    const flashHighlight = (at: Anchor | null, color: string): void => {
+      const el = at ? find(at) : null
+      if (!(el instanceof HTMLElement)) return
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      const prevOutline = el.style.outline
+      const prevBg = el.style.backgroundColor
+      el.style.outline = `3px solid ${color}`
+      el.style.backgroundColor = `color-mix(in srgb, ${color} 18%, transparent)`
+      realSetTimeout(() => {
+        el.style.outline = prevOutline
+        el.style.backgroundColor = prevBg
+      }, 7_000)
+    }
+    const onMirrorKey = (event: Event): void => {
+      if (!start.mirror || !may.act || replaying || !event.isTrusted) return
+      const e = event as KeyboardEvent
+      if (/^(?:Shift|Control|Alt|Meta)$/.test(e.key)) return
+      e.preventDefault()
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        post({ t: 'mirror-input', input: { kind: 'type', text: e.key } })
+      } else {
+        post({ t: 'mirror-input', input: { kind: 'key', key: e.key } })
+      }
+    }
+    const onMirrorWheel = (event: Event): void => {
+      if (!start.mirror || !may.act || replaying || !event.isTrusted) return
+      const e = event as WheelEvent
+      post({ t: 'mirror-input', input: { kind: 'wheel', x: Math.round(e.clientX), y: Math.round(e.clientY), dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) } })
+    }
+    const lastMediaOp = new WeakMap<HTMLMediaElement, number>()
+    const onMedia = (action: 'play' | 'pause' | 'seek') => (event: Event): void => {
+      const el = event.target
+      if (!(el instanceof HTMLMediaElement)) return
+      if (pageMuted) syncMute(el)
+      if (replaying || !may.act) return
+      // Only sync user-initiated playback changes, not page autoplay on load.
+      if (performance.now() - actedAt > 2500) return
+      const now = performance.now()
+      if (action === 'seek' && now - (lastMediaOp.get(el) ?? 0) < 250) return
+      lastMediaOp.set(el, now)
+      const opId = newId()
+      causes(opId)
+      say('op', { opId, kind: 'media', at: anchorOf(el), media: { action, time: Math.round(el.currentTime * 100) / 100, ...(el.playbackRate !== 1 ? { rate: el.playbackRate } : {}) } })
     }
     let keyHandlers = 0
     const onKey = (event: Event): void => {
@@ -2384,16 +2781,52 @@ type Bag = Record<PropertyKey, any>
       if (o.kind === 'drag') return follow(o, true)
       const target = el as HTMLElement
       const { box: r } = placeOf(target)
-      const mouse = { bubbles: true, cancelable: true, composed: true, view: window, detail: 1, button: 0, ...pointAt(r, o.px, o.x ?? 0.5, o.y ?? 0.5) }
+      const m = o.mods ?? 0
+      const modFlags = { ctrlKey: Boolean(m & 1), metaKey: Boolean(m & 2), shiftKey: Boolean(m & 4), altKey: Boolean(m & 8) }
+      const btn = o.button ?? 0
+      const mouse = { bubbles: true, cancelable: true, composed: true, view: window, detail: o.clicks ?? 1, button: btn, ...modFlags, ...pointAt(r, o.px, o.x ?? 0.5, o.y ?? 0.5) }
       if (o.kind === 'click') {
         const pointer = { ...mouse, pointerId: 1, pointerType: 'mouse', isPrimary: true }
         for (const type of ['pointerover', 'mouseover', 'pointermove', 'mousemove']) target.dispatchEvent(new (type.startsWith('p') ? PointerEvent : MouseEvent)(type, pointer))
-        target.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }))
-        target.dispatchEvent(new MouseEvent('mousedown', { ...mouse, buttons: 1 }))
+        const buttons = btn === 2 ? 2 : 1
+        target.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons }))
+        target.dispatchEvent(new MouseEvent('mousedown', { ...mouse, buttons }))
         focus(target.closest<HTMLElement>('a[href],button,input,textarea,select,[tabindex],[contenteditable]'))
         target.dispatchEvent(new PointerEvent('pointerup', pointer))
         target.dispatchEvent(new MouseEvent('mouseup', mouse))
-        target.dispatchEvent(new PointerEvent('click', pointer))
+        if (btn === 2) {
+          target.dispatchEvent(new MouseEvent('contextmenu', mouse))
+        } else {
+          target.dispatchEvent(new PointerEvent('click', pointer))
+          if (o.clicks === 2) target.dispatchEvent(new MouseEvent('dblclick', mouse))
+        }
+      } else if (o.kind === 'dnd') {
+        const dest = o.to ? find(o.to) : null
+        if (!dest) return
+        let dt: DataTransfer | undefined
+        try {
+          dt = new DataTransfer()
+          if (o.text) dt.setData('text/plain', o.text)
+        } catch { /* fallback without DataTransfer */ }
+        const init: DragEventInit = { bubbles: true, cancelable: true, composed: true, ...(dt ? { dataTransfer: dt } : {}) }
+        target.dispatchEvent(new DragEvent('dragstart', init))
+        dest.dispatchEvent(new DragEvent('dragenter', init))
+        dest.dispatchEvent(new DragEvent('dragover', init))
+        dest.dispatchEvent(new DragEvent('drop', init))
+        target.dispatchEvent(new DragEvent('dragend', init))
+      } else if (o.kind === 'media' && el instanceof HTMLMediaElement && o.media) {
+        if (o.media.rate && el.playbackRate !== o.media.rate) el.playbackRate = o.media.rate
+        if (Math.abs(el.currentTime - o.media.time) > 0.4) try { el.currentTime = o.media.time } catch { /* not seekable yet */ }
+        if (pageMuted) syncMute(el)
+        if (o.media.action === 'play') {
+          void el.play().catch(() => {
+            if (!el.muted) {
+              el.muted = true
+              void el.play().catch(() => {})
+              post({ t: 'notice', message: 'Video started muted — unmute it if you want sound.' })
+            }
+          })
+        } else if (o.media.action === 'pause') el.pause()
       } else if (o.kind === 'check') {
         if ((el as HTMLInputElement).checked !== o.on) target.click()
       } else if (o.kind === 'select') {
@@ -2478,7 +2911,10 @@ type Bag = Record<PropertyKey, any>
       realSetTimeout(() => {
         const n = (tries.get(o.opId) ?? 0) + 1
         tries.set(o.opId, n)
-        if (n < 20 && el.isConnected && el.getClientRects().length && layer.outerHTML === before) expect(o)
+        // Startup scripts may have put the same pop-up back, with a new node and the handler.
+        const now = locate(o)
+        const box = now && layerOf(now, /^fixed$/)
+        if (n < 20 && now && box && now.getClientRects().length && box.outerHTML === before) expect(o)
       }, 500)
     }
     // ---- Cookie boxes, answered with only what is necessary ----
@@ -2566,7 +3002,11 @@ type Bag = Record<PropertyKey, any>
         return travel(Number(o.text) || -1)
       }
       await (settled ??= quiet(300, 6000))
-      if (catchingUp) await quiet(75, 3000)
+      if (catchingUp) {
+        // Scripts hook into the settled DOM and their timers put handlers back.
+        await settlingDone
+        await quiet(75, 3000)
+      }
       const asked = performance.now()
       const patience = asked + (catchingUp ? Math.max(hoping, 300) : 4000)
       let el = o.at ? locate(o) : document.body
@@ -2585,7 +3025,7 @@ type Bag = Record<PropertyKey, any>
       if (edit?.el === el) finish()
       did()
       if (o.kind === 'wheel') return spin(o, el, true)
-      if (catchingUp) redoPast(o, el)
+      if (catchingUp || o.kind === 'click') redoPast(o, el)
       else redo(o, el)
     }
 
@@ -2631,8 +3071,33 @@ type Bag = Record<PropertyKey, any>
         plotting ||= realSetTimeout(plot, 0) as unknown as number
       } else if (data.t === 'view') try { lookAt(data.v) } catch { /* not a place this page has */ }
       else if (data.t === 'where') tellView()
-      else if (data.t === 'hides') setHides(data.selectors as string[])
-      else if (data.t === 'pick') pick(Boolean(data.on))
+      else if (data.t === 'hides') setHides(data.selectors as Array<string | { selector: string; mode?: 'hide' | 'blur' }>)
+      else if (data.t === 'pick') pick(Boolean(data.on), data.mode === 'blur' ? 'blur' : 'hide')
+      else if (data.t === 'highlight') flashHighlight((data.at as Anchor) ?? null, String(data.color || '#0f5c6e'))
+      else if (data.t === 'mirror-patch' && start.mirror) {
+        keep(data.blobs ?? [])
+        const needs = (data.needs ?? []) as Array<{ url: string; hash: string | null }>
+        const nextHtml = String(data.html ?? '').replace(/cbres:(\d+):/g, (_, i) => local.get(needs[Number(i)]?.hash ?? '') ?? 'data:,')
+        const doc = new DOMParser().parseFromString(nextHtml, 'text/html')
+        if (doc.body && document.body) {
+          const sx = scrollX
+          const sy = scrollY
+          document.body.innerHTML = doc.body.innerHTML
+          applyHides()
+          window.scrollTo({ left: sx, top: sy, behavior: 'instant' })
+          plotSoon()
+        }
+      }
+      else if (data.t === 'spotlight') spotlightMode = Boolean(data.on)
+      else if (data.t === 'mute') setMuted(Boolean(data.on))
+      else if (data.t === 'unlock-scroll') {
+        document.documentElement.style.setProperty('overflow', 'auto', 'important')
+        if (document.body) {
+          document.body.style.setProperty('overflow', 'auto', 'important')
+          if (document.body.style.height === '100vh') document.body.style.removeProperty('height')
+        }
+        look()
+      }
       else if (data.t === 'covers') post({ t: 'covers', covers: covers() })
       else if (data.t === 'nudge') queue(() => {
         const el = locate(data.op)
@@ -2650,7 +3115,10 @@ type Bag = Record<PropertyKey, any>
         try { within(data.op.opId, false, () => retype(el as HTMLElement, data.op, false)) } finally { replaying = false }
       } else if (data.t === 'sync') queue(async () => {
         await quiet(75, 1500)
-        if (data.live) catchingUp = false
+        if (data.live) {
+          await settlingDone
+          catchingUp = false
+        }
         post({ t: 'synced', id: data.id })
       })
       else if (data.t === 'part') {
@@ -2689,6 +3157,17 @@ type Bag = Record<PropertyKey, any>
     for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'keydown', 'keypress', 'keyup', 'beforeinput', 'paste', 'drop', 'dragstart', 'touchstart']) on(window, type, onAny)
     on(window, 'error', onLoadError)
     on(window, 'click', onClick)
+    on(window, 'contextmenu', onContextMenu)
+    on(window, 'mouseup', onSelectUp)
+    if (start.mirror) {
+      on(window, 'keydown', onMirrorKey)
+      on(window, 'wheel', onMirrorWheel)
+    }
+    on(window, 'dragstart', onDragStart)
+    on(window, 'drop', onDrop)
+    on(window, 'play', onMedia('play'))
+    on(window, 'pause', onMedia('pause'))
+    on(window, 'seeked', onMedia('seek'))
     on(window, 'beforeinput', onBeforeInput)
     on(window, 'pointerdown', onDown)
     on(window, 'pointermove', onMove)
@@ -2721,7 +3200,8 @@ type Bag = Record<PropertyKey, any>
     }
     const follows = (link: Element): (() => void) | null => {
       const href = (apply(realGet, link, ['href']) ?? apply(realGet, link, ['xlink:href'])) as string | null
-      return href === null ? null : link.hasAttribute('download') ? () => {} : () => go(href)
+      const blank = (apply(realGet, link, ['target']) as string | null)?.toLowerCase() === '_blank'
+      return href === null ? null : link.hasAttribute('download') ? () => {} : () => go(href, blank)
     }
     on(window, 'click', (e: MouseEvent) => {
       const link = e.composedPath().find((n): n is Element => n instanceof HTMLAnchorElement || n instanceof HTMLAreaElement || n instanceof SVGAElement)
@@ -2764,23 +3244,70 @@ type Bag = Record<PropertyKey, any>
 
     watch.observe(document, { childList: true, subtree: true })
     let loaded = false
+    let hooked = Boolean(start.still)
     const done = (): void => {
-      if (loaded) return
+      if (loaded || !hooked) return
       loaded = true
       if (here.hash) scrollToHash()
       moved()
       post({ t: 'loaded' })
     }
     on(window, 'load', () => realSetTimeout(done, 0), false)
-    realSetTimeout(done, 10_000)
+    realSetTimeout(() => { endSettling(); hooked = true; done() }, 10_000)
     writing = true
     if (start.still) document.write(`<meta http-equiv="Content-Security-Policy" content="script-src 'none'">`)
     document.write(html.includes('data-cb-core') ? html : `<style data-cb-core>${CRUFT_CSS}</style>${html}`)
     document.close()
     writing = false
+    if (settling) rememberIds(document)
+    const restoreCanvas = (): void => {
+      for (const canvas of document.querySelectorAll('canvas[data-cb-canvas]')) {
+        const data = canvas.getAttribute('data-cb-canvas')
+        canvas.removeAttribute('data-cb-canvas')
+        if (!data || !(canvas instanceof HTMLCanvasElement)) continue
+        const picture = new Image()
+        picture.onload = () => { try { canvas.getContext('2d')?.drawImage(picture, 0, 0) } catch { /* the page owns this canvas */ } }
+        picture.src = data
+      }
+    }
+    const hookScripts = async (): Promise<void> => {
+      const held = [...document.querySelectorAll('script[type="application/cb-script"], script[type="application/cb-module"]')] as HTMLScriptElement[]
+      for (const old of held) {
+        await new Promise<void>(resolve => {
+          const next = document.createElement('script')
+          for (const { name, value } of [...old.attributes]) if (name !== 'type') apply(realSet, next, [name, value])
+          if (old.type === 'application/cb-module') next.type = 'module'
+          else next.async = false
+          const src = apply(realGet, old, ['src']) as string | null
+          if (!src) next.text = old.text
+          next.onload = next.onerror = () => resolve()
+          old.replaceWith(next)
+          if (!src) resolve()
+        })
+      }
+    }
+    restoreCanvas()
     hideCruft(document)
     applyHides()
     unlockWall()
+    for (const img of document.images) if (pictured(img)) showImage(img)
+    void (start.still ? Promise.resolve() : hookScripts()).then(async () => {
+      if (settling) {
+        document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }))
+        window.dispatchEvent(new Event('load'))
+      }
+      hooked = true
+      hideCruft(document)
+      applyHides()
+      unlockWall()
+      for (const img of document.images) if (pictured(img) && !(img.complete && img.naturalWidth)) showImage(img)
+      done()
+      if (settling) {
+        // Startup timers may briefly touch the settled DOM; finish as soon as it quiets down.
+        await quiet(250, 2000)
+        endSettling()
+      }
+    })
     wallLock.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
     if (document.body) wallLock.observe(document.body, { attributes: true, attributeFilter: ['style', 'class'] })
     realSetTimeout(look, 400)

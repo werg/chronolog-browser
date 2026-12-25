@@ -2,7 +2,7 @@
 // The frame a shared page lives in, seen from outside: it holds the downloads, answers the
 // runtime's questions through `link`, and feeds it other people's actions in the log's order.
 import RUNTIME from 'cb:runtime'
-import type { Cover, Hide, PageHead, PageOp, Pointer, Sum, View } from '../types.js'
+import type { Anchor, Cover, Hide, PageHead, PageOp, Pointer, Sum, View } from '../types.js'
 import { unpack } from './unpack.js'
 import type { Frame, Head } from '../shared/wire.js'
 
@@ -20,8 +20,8 @@ export interface SandboxHandlers {
   onOp(op: PageOp): void
   onDraft(op: PageOp): void
   /** The page wants to go somewhere. `auto`: by itself, not because of anyone. */
-  onOpen(to: { url: string; method?: string; type?: string; op: string | null; auto: boolean }, body?: Uint8Array): void
-  onMoved(at: { url: string; title: string }): void
+  onOpen(to: { url: string; method?: string; type?: string; op: string | null; auto: boolean; newTab?: boolean }, body?: Uint8Array): void
+  onMoved(at: { url: string; title: string; back?: boolean; forward?: boolean }): void
   /** An action found nothing to act on: this copy differs there. */
   onMissed(): void
   /** What happened here happened in another order than the log says. */
@@ -36,7 +36,13 @@ export interface SandboxHandlers {
   onStrayed?(): void
   /** Where the element is that would go, while this person points at one; null once that is over. */
   onPicking?(box: { x: number; y: number; width: number; height: number } | null): void
-  onPicked?(hide: { selector: string; label: string }): void
+  onPicked?(hide: { selector: string; label: string; mode?: 'hide' | 'blur' }): void
+  /** The user selected text and may choose to highlight it for everyone. */
+  onSelected?(selection: { quote: string; at?: Anchor } | null): void
+  /** The hoster opened or closed a native file picker. */
+  onFilePicking?(on: boolean): void
+  /** Remote input captured in Mirror Mode to forward to the hoster's browser. */
+  onMirrorInput?(input: Record<string, unknown>): void
   /** This copy answered a cookie box by itself, with the button of that name. */
   onRefused?(label: string): void
   /** What this copy still sees on top of the page, to take off. */
@@ -44,8 +50,8 @@ export interface SandboxHandlers {
 }
 
 /** Where this person points or looks now. `p` is null once the pointer left the page. */
-export interface Here { p?: Pointer | null; down?: boolean; v?: View; frame?: number[] }
-export interface Spot { who: string; x: number; y: number }
+export interface Here { p?: Pointer | null; down?: boolean; ping?: boolean; v?: View; frame?: number[] }
+export interface Spot { who: string; x: number; y: number; off?: 'top' | 'bottom' | 'left' | 'right' }
 
 type Message = { t: string } & Record<string, any>
 interface Doc { port: MessagePort; frame: number[]; has: Set<string>; ready: boolean; queue: Message[] }
@@ -129,8 +135,8 @@ export class Sandbox {
   private readonly asked = new Map<number, { doc: Doc; id: number; url: string; child?: Child }>()
   readonly copy = ++copies
   private readonly sockets = new Set<string>()
-  /** What the hoster took off the page: also for documents that are yet to open. */
-  private hides: string[] = []
+  /** What the hoster took off or blurred on the page: also for documents that are yet to open. */
+  private hides: Array<{ selector: string; mode?: 'hide' | 'blur' }> = []
   private closed = false
   private answered = false
   private loaded = false
@@ -150,6 +156,8 @@ export class Sandbox {
     private readonly on: SandboxHandlers,
     /** Only repeats what was, and never asks anything new. */
     private readonly replay = false,
+    /** Live Host DOM Mirror mode: script-free static DOM patched from host. */
+    readonly mirror = false,
   ) {
     const el = this.element = document.createElement('iframe')
     el.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock')
@@ -180,7 +188,7 @@ export class Sandbox {
     const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
     if (this.closed) return
     const { id, seed, now } = this.page
-    port.postMessage({ t: 'document', page: { id, seed, now }, head, html, blobs, boot: BOOT, frame, still, secretSelectors: SECRET_SELECTORS })
+    port.postMessage({ t: 'document', page: { id, seed, now }, head, html, blobs, boot: BOOT, frame, still: still || this.mirror, mirror: this.mirror, secretSelectors: SECRET_SELECTORS })
     for (const [hash] of blobs) doc.has.add(hash)
   }
 
@@ -230,12 +238,12 @@ export class Sandbox {
       }
       // Typed, and taken back again
       case 'nothing': return void this.done.delete(m.opId)
-      case 'open': return m.top ? this.on.onOpen({ url: m.url, method: m.method, type: m.type, op: m.op, auto: m.auto }, m.body && new Uint8Array(m.body)) : undefined
+      case 'open': return m.top ? this.on.onOpen({ url: m.url, method: m.method, type: m.type, op: m.op, auto: m.auto, newTab: Boolean(m.newTab) }, m.body && new Uint8Array(m.body)) : undefined
       case 'moved': return doc.frame.length ? undefined : this.on.onMoved(m as never)
       case 'missed': return this.on.onMissed()
       case 'pong': return void (this.answered = true)
-      case 'here': return this.on.onHere?.({ ...('p' in m ? { p: m.p, down: Boolean(m.down) } : { v: m.v }), ...(doc.frame.length ? { frame: doc.frame } : {}) })
-      case 'spots': return doc.frame.length || !Array.isArray(m.spots) ? undefined : this.on.onSpots?.(m.spots.map((s: Spot) => ({ who: String(s.who), x: Number(s.x) || 0, y: Number(s.y) || 0 })))
+      case 'here': return this.on.onHere?.({ ...('p' in m ? { p: m.p, down: Boolean(m.down), ...(m.ping ? { ping: true } : {}) } : { v: m.v }), ...(doc.frame.length ? { frame: doc.frame } : {}) })
+      case 'spots': return doc.frame.length || !Array.isArray(m.spots) ? undefined : this.on.onSpots?.(m.spots.map((s: Spot) => ({ who: String(s.who), x: Number(s.x) || 0, y: Number(s.y) || 0, ...(s.off ? { off: s.off } : {}) })))
       case 'strayed': return this.on.onStrayed?.()
       case 'place':
         this.placed?.(m.place)
@@ -250,7 +258,10 @@ export class Sandbox {
           contentHidden: Boolean(m.contentHidden),
         })
       case 'picking': return doc.frame.length ? undefined : this.on.onPicking?.(m.box ?? null)
-      case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80) })
+      case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80), mode: m.mode === 'blur' ? 'blur' : 'hide' })
+      case 'selected': return doc.frame.length ? undefined : this.on.onSelected?.(m.quote ? { quote: String(m.quote).slice(0, 160), at: m.at as Anchor | undefined } : null)
+      case 'file-picking': return this.on.onFilePicking?.(Boolean(m.on))
+      case 'mirror-input': return this.on.onMirrorInput?.(m.input as Record<string, unknown>)
       case 'refused': return this.on.onRefused?.(String(m.label).slice(0, 80))
       case 'covers':
         for (const tell of this.asking.splice(0)) tell(m.covers as Cover[])
@@ -259,6 +270,7 @@ export class Sandbox {
         for (const tell of this.summed.splice(0)) tell(m.sum as Sum)
         return
       case 'watching': return this.on.onNotice('You are watching only. Ask the person sharing for control.')
+      case 'file-refused': return this.on.onNotice('Only the person sharing can choose files from their computer.')
       case 'secret-refused': return this.on.onNotice('Only the person sharing can fill in passwords and card fields.')
       case 'secret':
         this.holdsSecret = true
@@ -321,10 +333,24 @@ export class Sandbox {
       const doc = this.docs.get(String(head.key).split('|')[0])
       doc?.port.postMessage({ ...head, body: body.slice().buffer })
     } else if (head.t === 'hides' && head.page === this.page.id) {
-      this.hides = (head.hides as Hide[]).map(h => h.selector)
+      this.hides = (head.hides as Hide[]).map(h => ({ selector: h.selector, ...(h.mode === 'blur' ? { mode: 'blur' as const } : {}) }))
       for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'hides', selectors: this.hides })
     }
   }
+
+  /** Patches a mirrored page's DOM in place without reloading the iframe. */
+  async patchMirror(head: PageHead, html: string): Promise<void> {
+    if (this.closed || !this.mirror) return
+    const doc = this.docs.get('')
+    if (!doc) return
+    const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
+    if (this.closed) return
+    for (const [hash] of blobs) doc.has.add(hash)
+    this.tell([], { t: 'mirror-patch', html, blobs, needs: head.needs })
+  }
+
+  /** Highlights an anchored element briefly when a collaborator shares a text highlight. */
+  highlight(at: Anchor | null, color: string): void { this.tell([], { t: 'highlight', at, color }) }
 
   private tell(frame: number[] | undefined, m: Message): void {
     const doc = this.docs.get((frame ?? []).join('.'))
@@ -443,8 +469,14 @@ export class Sandbox {
   /** The same things are off here as in another copy of the page. */
   hideAll(like: Sandbox): void { this.hides = like.hides }
 
-  /** The next click takes what is there off the page. */
-  pick(on: boolean): void { this.tell([], { t: 'pick', on }) }
+  /** The next click takes what is there off (or blurs it on) the page. */
+  pick(on: boolean, mode: 'hide' | 'blur' = 'hide'): void { this.tell([], { t: 'pick', on, mode }) }
+  /** Non-destructive spotlight pointer mode: clicking highlights without triggering page actions. */
+  setSpotlight(on: boolean): void { this.tell([], { t: 'spotlight', on }) }
+  /** Local page mute: silences video/audio on this tab without affecting others. */
+  setMuted(on: boolean): void { for (const doc of this.docs.values()) this.tell(doc.frame, { t: 'mute', on }) }
+  /** Force-clears scroll lock on html/body when a leftover overlay froze scrolling. */
+  unlockScroll(): void { this.tell([], { t: 'unlock-scroll' }) }
 
   private asking: Array<(covers: Cover[]) => void> = []
   /** What lies over the page right now. A page that is too busy to say counts as clear. */
@@ -460,10 +492,13 @@ export class Sandbox {
 
   private summed: Array<(sum: Sum) => void> = []
   sum(): Promise<Sum> {
-    return new Promise(resolve => {
-      this.summed.push(resolve)
-      this.tell([], { t: 'sum' })
-    })
+    return Promise.race([
+      new Promise<Sum>(resolve => {
+        this.summed.push(resolve)
+        this.tell([], { t: 'sum' })
+      }),
+      new Promise<Sum>(r => setTimeout(r, 4000, { lines: [], over: [] })),
+    ])
   }
 
   place(): Promise<unknown> {
@@ -475,13 +510,18 @@ export class Sandbox {
   private finishing: (() => void) | null = null
   /** What is being typed here counts as said now. */
   finish(): Promise<void> {
-    const docs = [...this.docs.values()].filter(d => d.ready)
     return new Promise(resolve => {
-      let left = docs.length
-      this.finishing = () => { if (--left <= 0) resolve() }
-      if (!left) return resolve()
-      for (const { port } of docs) port.postMessage({ t: 'finish' })
-      setTimeout(resolve, 500)
+      const started = Date.now()
+      const go = (): void => {
+        const docs = [...this.docs.values()].filter(d => d.ready)
+        if (!docs.length && this.docs.size && Date.now() - started < 500) return void setTimeout(go, 20)
+        let left = docs.length
+        this.finishing = () => { if (--left <= 0) resolve() }
+        if (!left) return resolve()
+        for (const { port } of docs) port.postMessage({ t: 'finish' })
+        setTimeout(resolve, 500)
+      }
+      go()
     })
   }
   restore(place: unknown): void { this.tell([], { t: 'restore', place }) }

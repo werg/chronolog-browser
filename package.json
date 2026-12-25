@@ -5,15 +5,12 @@
   "type": "module",
   "license": "MIT",
   "description": "A live web page shared in a Chronolog room: everyone runs the page, clicks and typing travel over the room's log and direct links",
-  "bin": {
-    "chronolog-browser": "./dist/bin/chronolog-browser.js"
-  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.browser.json",
-    "test": "npm run build && node --test dist/tests/unit/*.test.js dist/tests/e2e/*.test.js",
-    "test:unit": "npm run build && node --test dist/tests/unit/*.test.js",
-    "test:e2e": "npm run build && node --test dist/tests/e2e/*.test.js",
+    "test": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js dist/tests/e2e/*.test.js",
+    "test:unit": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js",
+    "test:e2e": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/e2e/*.test.js",
     "bench": "npm run build && node scripts/bench.mjs"
   },
   "dependencies": {
@@ -45,6 +42,7 @@
     "./companion": {
       "types": "./dist/src/companion/share.d.ts",
       "import": "./dist/src/companion/share.js"
-    }
+    },
+    "./companion-bundle": "./dist/companion/companion.mjs"
   }
 }

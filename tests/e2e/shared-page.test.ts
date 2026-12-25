@@ -29,7 +29,7 @@ test('one page, live for everyone', { timeout: 90_000 }, async (t: TestContext) 
     await both('#feed', /^feed 1 /)
     await both('#socket', 'welcome;echo hi;')
     for (const id of ['#random', '#feed', '#clock']) assert.equal(await text(ada, id), await text(bob, id), id)
-    assert.deepEqual([site.counts['GET /'], site.counts['GET /api/feed'], site.counts.sockets, site.counts.messages, site.counts['GET /style.css']], [1, 1, 1, 1, 1])
+    assert.deepEqual([site.counts['GET /'], site.counts['GET /inner'], site.counts['GET /api/feed'], site.counts.sockets, site.counts.messages, site.counts['GET /style.css']], [1, 1, 1, 1, 1, 2])
     assert.equal(site.counts['GET /analytics.js'], undefined)
     assert.equal(site.counts['GET /old.js'], undefined)
     for (const page of [ada, bob]) {

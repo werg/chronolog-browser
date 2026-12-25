@@ -4,12 +4,12 @@
 //
 //   const view = mountSharedBrowser(element, { session, links: attachment.rtc })
 //   view.destroy()
-import { EXAMPLE, shareCommand, toAddress, type SignIn } from './address.js'
+import { EXAMPLE, shareCommand, shareUri, toAddress, type SignIn } from './address.js'
 import { h, icon, type IconName } from './dom.js'
 import type { PeerLinks } from './peers.js'
-import { Room, type PersonalSite, type RoomSession } from './room.js'
+import { Room, newId, type PersonalSite, type RoomSession } from './room.js'
 import { replayView } from './replay-view.js'
-import type { Approval, ApprovalDecision, Hide, SeatRole } from '../types.js'
+import type { Anchor, Approval, ApprovalDecision, Hide, SeatRole } from '../types.js'
 import CSS from './embed.css'
 
 export interface PageSession extends RoomSession {
@@ -56,14 +56,19 @@ function publicByLog({ content, genesis }: PageSession): boolean | undefined {
 
 export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   session, links, topic = 'browser', label = '', nameOf = () => null, canWrite = () => true, isPublic = () => undefined,
-  command = `npx chronolog-browser share ${EXAMPLE}`, search = 'https://duckduckgo.com/?q=%s',
+  command = `tendril share ${EXAMPLE}`, search = 'https://duckduckgo.com/?q=%s',
 }: SharedBrowserOptions): SharedBrowserHandle {
   let destroyed = false
   let ready = false
-  /** This person asked to share in place of a hoster who is away. */
+  /** This person asked to share in place of a hoster who is away, or accepted a handoff. */
   let offering = false
+  let handoffUrl = ''
+  let handoffKeepRoom = false
   let joining = false
   let shownUrl = ''
+  let drawing = false
+  let matchHostView = false
+  let pendingSelection: { quote: string; at?: Anchor } | null = null
   let reach = publicByLog(session)
   const me = session.publicKeyHex
   const roomIsPublic = (): boolean | undefined => reach ?? isPublic()
@@ -94,36 +99,100 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   // ---- Layout ----
   const button = (text: string, title: string, run: () => void, sign?: IconName): HTMLButtonElement =>
     h('button', { type: 'button', title, 'aria-label': title, onclick: run }, sign ? icon(sign) : null, text ? h('span', {}, text) : null) as HTMLButtonElement
+  const backButton = button('', 'Back', () => room.travel(-1), 'back')
+  const forwardButton = button('', 'Forward', () => room.travel(1), 'forward')
+  const reloadButton = button('', 'Reload', () => room.reload(), 'reload')
+  const newTabButton = button('', 'Open a new shared tab', () => room.openTab(), 'plus')
   const address = h('input', { class: 'address', type: 'text', spellcheck: false, autocomplete: 'off', 'aria-label': 'Address', placeholder: 'Search or enter an address', enterkeyhint: 'go' }) as HTMLInputElement
-  const form = h('form', { class: 'bar' },
-    button('', 'Back', () => room.travel(-1), 'back'), button('', 'Forward', () => room.travel(1), 'forward'), button('', 'Reload', () => room.reload(), 'reload'),
-    address) as HTMLFormElement
+  const form = h('form', { class: 'bar' }, backButton, forwardButton, reloadButton, address, newTabButton) as HTMLFormElement
+  const tabBar = h('div', { class: 'tabs hidden', role: 'tablist', 'aria-label': 'Shared tabs' })
   const status = h('span', { class: 'status', role: 'status' })
   const soloButton = button('Just me', 'Use the page by yourself for a while. The others see nothing of it, and nothing is submitted.', () => room.setSolo(!room.solo), 'solo')
+  const muteButton = button('', 'Mute videos on this page only for you', () => room.setMuted(!room.muted), 'sound')
+  const spotlightButton = button('Point', 'Highlight where you click without clicking the page (or hold Alt and click)', () => {
+    room.setSpotlight(!room.spotlight)
+    if (room.spotlight) {
+      drawing = false
+      ink.classList.remove('active')
+      notice('Spotlight on: click anywhere to point it out without clicking the page.')
+    }
+    paint()
+  }, 'spotlight')
+  const drawButton = button('Draw', 'Draw temporary circles or arrows on screen for everyone (fades after 8s)', () => {
+    drawing = !drawing
+    if (drawing && room.spotlight) room.setSpotlight(false)
+    ink.classList.toggle('active', drawing)
+    if (drawing) notice('Draw mode on: sketch anywhere on screen. Strokes fade out automatically.')
+    paint()
+  }, 'draw')
+  const matchViewButton = button('Match screen', 'Match the sharer’s screen width so menus and layouts line up 1-for-1', () => {
+    matchHostView = !matchHostView
+    applyViewportMatch()
+    paint()
+  }, 'fit')
+  const bookmarkButton = button('Mark', 'Bookmark this moment in the recording so teammates can jump right here', () => {
+    const labelText = window.prompt('Label for this moment (e.g. “Favorite rental” or “Approved post”):', '')
+    if (labelText === null) return
+    void room.bookmarkMoment(labelText.trim() || 'Bookmarked moment').then(ok => { if (ok) notice('Moment bookmarked in the recording.') })
+  }, 'bookmark')
+  const pins = h('div', { class: 'pins hidden', role: 'region', 'aria-label': 'Pinned shortlist' })
+  const pinsButton = button('Pins', 'Shared shortlist of pinned pages, listings, flights or posts', () => {
+    const opening = pins.classList.contains('hidden')
+    closePopovers('pins')
+    pins.classList.toggle('hidden', !opening)
+    pinsButton.setAttribute('aria-expanded', String(opening))
+    if (opening) paintPins()
+  }, 'pin')
+  pinsButton.setAttribute('aria-expanded', 'false')
+  pins.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return
+    closePopovers()
+    pinsButton.focus()
+  })
   const catchUpButton = button('Catch up', 'Someone did something your page does not have. Open it again as it is for the others.', () => room.catchUpNow(), 'reload')
   let personal: PersonalSite[] = []
+  let trustedOrigins: string[] = []
   const leftovers = h('div', { class: 'leftovers hidden', role: 'region', 'aria-label': 'Leftover overlays' })
   let look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean } | null = null
+  const closePopovers = (except?: 'people' | 'clean' | 'pins'): void => {
+    if (except !== 'people' && !people.classList.contains('hidden')) {
+      people.classList.add('hidden')
+      peopleButton.setAttribute('aria-expanded', 'false')
+    }
+    if (except !== 'clean' && !leftovers.classList.contains('hidden')) {
+      leftovers.classList.add('hidden')
+      cleanButton.setAttribute('aria-expanded', 'false')
+    }
+    if (except !== 'pins' && !pins.classList.contains('hidden')) {
+      pins.classList.add('hidden')
+      pinsButton.setAttribute('aria-expanded', 'false')
+    }
+  }
   const cleanButton = button('Clean up', 'Take something off the page for everyone, or put it back', () => {
-    cleanButton.setAttribute('aria-expanded', String(!leftovers.classList.toggle('hidden')))
+    const opening = leftovers.classList.contains('hidden')
+    closePopovers('clean')
+    leftovers.classList.toggle('hidden', !opening)
+    cleanButton.setAttribute('aria-expanded', String(opening))
   })
   cleanButton.setAttribute('aria-expanded', 'false')
   leftovers.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return
-    cleanButton.click()
+    closePopovers()
     cleanButton.focus()
   })
   const people = h('div', { class: 'people hidden' })
   const faces = h('span', { class: 'faces' })
   people.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return
-    peopleButton.click()
+    closePopovers()
     peopleButton.focus()
   })
   const peopleButton = button('', 'See who is here and who may control the page', () => {
-    const shown = !people.classList.toggle('hidden')
-    peopleButton.setAttribute('aria-expanded', String(shown))
-    paintPeople()
+    const opening = people.classList.contains('hidden')
+    closePopovers('people')
+    people.classList.toggle('hidden', !opening)
+    peopleButton.setAttribute('aria-expanded', String(opening))
+    if (opening) paintPeople()
   })
   peopleButton.classList.add('who')
   peopleButton.setAttribute('aria-expanded', 'false')
@@ -141,9 +210,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     setTimeout(() => { handButton.disabled = false }, 15_000)
     notice('Asked. You can click and type once they agree.')
   }, 'hand')
-  const prepareButton = button('Prepare', 'Have the browser to yourself for a moment: answer a cookie box, sign in, find a page. The others wait until you show it.', () => room.prepare(), 'solo')
-  /** After showing a page the hoster hears that it arrived. */
-  let tellSame = false
+  const prepareButton = button('Pause', 'Have the browser to yourself for a moment: answer a cookie box, sign in, find a page. The others wait until you show it.', () => room.prepare(), 'solo')
+  /** After showing a page the hoster hears once that it arrived. */
+  let tellSamePage: string | null = null
   const showButton = button('Show everyone', 'Share this page as it is now, with what you did on it. Pages you had open before it stay yours.', () => {
     void askThenShow()
   }, 'share')
@@ -166,7 +235,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   }
   function showNow(): void {
     showButton.disabled = true
-    tellSame = true
+    tellSamePage = room.page?.head.id ?? ''
     void room.showEveryone()
     setTimeout(() => { showButton.disabled = false }, 3000)
   }
@@ -174,16 +243,139 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   const recordingsButton = button('Recordings', 'Recordings of pages that were shared here', () => void showRecordings(), 'recordings')
   const stopButton = button('Stop sharing', 'Stop sharing', () => void room.stopSharing().then(paint), 'stop')
   stopButton.classList.add('stop')
+  const pickBannerText = h('span', {}, 'Click anything on the page to hide it for everyone.')
+  const pickBanner = h('div', { class: 'pick-banner hidden', role: 'status' },
+    pickBannerText,
+    button('Cancel', 'Stop pointing at things to hide', () => {
+      room.pick(false)
+      root.classList.remove('picking')
+      aim.classList.add('hidden')
+      pickBanner.classList.add('hidden')
+    }))
+  const hlBar = h('div', { class: 'hl-bar hidden', role: 'status' },
+    button('Highlight for everyone', 'Share your selected text highlight with everyone on screen', () => {
+      if (!pendingSelection) return
+      room.shareHighlight(pendingSelection.quote, pendingSelection.at, colorOf(me))
+      notice(`Highlighted “${pendingSelection.quote.slice(0, 60)}${pendingSelection.quote.length > 60 ? '…' : ''}” for everyone.`)
+      pendingSelection = null
+      hlBar.classList.add('hidden')
+    }))
+  const SVG_NS = 'http://www.w3.org/2000/svg'
+  const ink = document.createElementNS(SVG_NS, 'svg')
+  ink.setAttribute('class', 'ink')
+  ink.setAttribute('viewBox', '0 0 1000 1000')
+  ink.setAttribute('preserveAspectRatio', 'none')
   const requests = h('div', { class: 'requests' })
   const notices = h('div', { class: 'notices', 'aria-live': 'polite' })
   const card = h('div', { class: 'start' })
   /** Around what would go. */
   const aim = h('i', { class: 'aim hidden' })
   const pointers = h('div', { class: 'pointers', 'aria-hidden': 'true' }, aim)
-  const stage = h('div', { class: 'stage' }, pointers, leftovers, people, requests, notices, card)
-  const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), h('div', { class: 'top' }, form, peopleButton, soloButton, recordingsButton, stopButton),
-    h('div', { class: 'strip' }, status, cleanButton, catchUpButton, takeOverButton, handButton, followButton, gatherButton, prepareButton, refuseButton, showButton), stage)
+  const stage = h('div', { class: 'stage' }, pointers, ink, pickBanner, hlBar, leftovers, people, pins, requests, notices, card)
+  const root = h('div', { class: 'cb-shared' }, h('style', {}, CSS), tabBar,
+    h('div', { class: 'top' }, form, pinsButton, peopleButton, muteButton, soloButton, recordingsButton, stopButton),
+    h('div', { class: 'strip' }, status, spotlightButton, drawButton, matchViewButton, bookmarkButton, cleanButton, catchUpButton, takeOverButton, handButton, followButton, gatherButton, prepareButton, refuseButton, showButton), stage)
   container.append(root)
+
+  // ---- Ephemeral freehand drawing overlay ----
+  interface StrokeState { path: SVGPathElement; pts: number[]; timer?: ReturnType<typeof setTimeout> }
+  const strokes = new Map<string, StrokeState>()
+  const renderStroke = (who: string, id: string, pts: number[], done?: boolean): void => {
+    let s = strokes.get(id)
+    if (!s) {
+      const path = document.createElementNS(SVG_NS, 'path')
+      path.setAttribute('stroke', colorOf(who))
+      path.setAttribute('fill', 'none')
+      path.setAttribute('stroke-width', '4')
+      path.setAttribute('stroke-linecap', 'round')
+      path.setAttribute('stroke-linejoin', 'round')
+      path.setAttribute('vector-effect', 'non-scaling-stroke')
+      ink.append(path)
+      strokes.set(id, s = { path, pts: [] })
+    }
+    s.pts.push(...pts)
+    let d = ''
+    for (let i = 0; i + 1 < s.pts.length; i += 2) d += `${i === 0 ? 'M' : 'L'}${(s.pts[i]! * 1000).toFixed(1)} ${(s.pts[i + 1]! * 1000).toFixed(1)} `
+    s.path.setAttribute('d', d)
+    if (s.timer) clearTimeout(s.timer)
+    s.timer = setTimeout(() => {
+      s!.path.classList.add('fading')
+      setTimeout(() => { s!.path.remove(); strokes.delete(id) }, 600)
+    }, done ? 7500 : 12_000)
+  }
+  let localStroke: { id: string; pts: number[]; sent: number; timer: ReturnType<typeof setTimeout> | null } | null = null
+  const inkPt = (ev: PointerEvent): [number, number] => {
+    const r = ink.getBoundingClientRect()
+    return [Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width))), Math.max(0, Math.min(1, (ev.clientY - r.top) / Math.max(1, r.height)))]
+  }
+  const flushStroke = (done = false): void => {
+    const s = localStroke
+    if (!s) return
+    if (s.timer) { clearTimeout(s.timer); s.timer = null }
+    const fresh = s.pts.slice(s.sent)
+    s.sent = s.pts.length
+    if (fresh.length || done) room.sendStroke({ id: s.id, pts: fresh, ...(done ? { done: true } : {}) })
+  }
+  ink.addEventListener('pointerdown', ev => {
+    if (!drawing || ev.button !== 0) return
+    ev.preventDefault()
+    ink.setPointerCapture(ev.pointerId)
+    const [x, y] = inkPt(ev)
+    localStroke = { id: newId(), pts: [x, y], sent: 0, timer: null }
+    renderStroke(me, localStroke.id, [x, y], false)
+  })
+  ink.addEventListener('pointermove', ev => {
+    if (!localStroke || !(ev.buttons & 1)) return
+    const [x, y] = inkPt(ev)
+    const lastX = localStroke.pts[localStroke.pts.length - 2]!
+    const lastY = localStroke.pts[localStroke.pts.length - 1]!
+    if (Math.hypot(x - lastX, y - lastY) < 0.004) return
+    localStroke.pts.push(x, y)
+    renderStroke(me, localStroke.id, [x, y], false)
+    localStroke.timer ??= setTimeout(() => flushStroke(false), 45)
+  })
+  const endLocalStroke = (): void => {
+    if (!localStroke) return
+    const id = localStroke.id
+    flushStroke(true)
+    renderStroke(me, id, [], true)
+    localStroke = null
+  }
+  ink.addEventListener('pointerup', endLocalStroke)
+  ink.addEventListener('pointercancel', endLocalStroke)
+
+  // ---- Breakpoint / Viewport width matching ----
+  const applyViewportMatch = (): void => {
+    const frame = room.shown?.sandbox.element
+    if (!frame) return
+    const vp = room.hostViewport
+    const active = matchHostView && !room.isHost && !room.solo && Boolean(vp && vp.w >= 200)
+    stage.classList.toggle('matched-view', active)
+    if (!active || !vp) {
+      frame.style.width = ''
+      frame.style.height = ''
+      frame.style.transform = ''
+      frame.style.left = ''
+      return
+    }
+    const sw = Math.max(1, stage.clientWidth)
+    const sh = Math.max(1, stage.clientHeight)
+    const scale = Math.min(1, sw / vp.w)
+    frame.style.width = `${vp.w}px`
+    frame.style.height = `${Math.round(sh / scale)}px`
+    frame.style.transform = scale < 1 ? `scale(${scale})` : ''
+    frame.style.left = scale >= 1 ? `${Math.max(0, Math.round((sw - vp.w) / 2))}px` : '0px'
+  }
+  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+    room.reportViewport(stage.clientWidth, stage.clientHeight)
+    applyViewportMatch()
+  }) : null
+  resizeObserver?.observe(stage)
+
+  root.addEventListener('pointerdown', ev => {
+    const path = ev.composedPath()
+    if (!path.includes(people) && !path.includes(peopleButton) && !path.includes(leftovers) && !path.includes(cleanButton) && !path.includes(pins) && !path.includes(pinsButton)) closePopovers()
+  })
 
   form.addEventListener('submit', ev => {
     ev.preventDefault()
@@ -192,12 +384,13 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     address.blur()
   })
 
-  function notice(message: string): void {
-    if ([...notices.children].some(n => n.textContent === message)) return
-    const el = h('div', { class: 'notice' }, message)
+  function notice(message: string, action?: { label: string; run: () => void }): void {
+    if ([...notices.children].some(n => n.firstChild?.textContent === message)) return
+    const el = h('div', { class: 'notice' }, h('span', {}, message),
+      action ? button(action.label, action.label, () => { el.remove(); action.run() }) : null)
     notices.append(el)
     while (notices.children.length > 4) notices.firstChild!.remove()
-    setTimeout(() => el.remove(), 7000)
+    setTimeout(() => el.remove(), action ? 11_000 : 7_000)
   }
 
   // The whole address at once, as browsers do: it is mostly replaced, seldom edited.
@@ -208,32 +401,48 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     address.blur()
   })
 
+  let shownBefore = ''
   const setAddress = (url: string): void => {
     shownUrl = url
     if (address.ownerDocument.activeElement !== address && (address.getRootNode() as ShadowRoot).activeElement !== address) address.value = url
   }
 
   // ---- The others' pointers ----
-  interface Mark { el: HTMLElement; idle: ReturnType<typeof setTimeout> | undefined; at: string }
+  interface Mark { el: HTMLElement; label: HTMLElement; idle: ReturnType<typeof setTimeout> | undefined; at: string; off?: string }
   const marks = new Map<string, Mark>()
   /** A pointer that rests is in the way of what is under it. */
   const REST_MS = 8000
-  function drawPointers(spots: Array<{ who: string; x: number; y: number }>): void {
+  const EDGE_ARROW: Record<string, string> = { top: '↑ ', bottom: '↓ ', left: '← ', right: '→ ' }
+  function drawPointers(spots: Array<{ who: string; x: number; y: number; off?: 'top' | 'bottom' | 'left' | 'right' }>): void {
     for (const [who, mark] of marks) {
       if (spots.some(s => s.who === who)) continue
       clearTimeout(mark.idle)
       mark.el.remove()
       marks.delete(who)
     }
-    for (const { who, x, y } of spots) {
+    for (const { who, x, y, off } of spots) {
       let mark = marks.get(who)
       if (!mark) {
-        const el = h('div', { class: 'pointer', 'data-who': nick(who) }, icon('pointer'), h('span', {}, nick(who)))
+        const tag = h('span', {}, nick(who))
+        const el = h('div', {
+          class: 'pointer', 'data-who': nick(who),
+          onclick: () => {
+            if (!mark?.off) return
+            room.follow(who)
+            notice(`Jumped to ${nick(who)}.`)
+          },
+        }, icon('pointer'), tag)
         el.style.setProperty('--who', colorOf(who))
         pointers.append(el)
-        marks.set(who, mark = { el, idle: undefined, at: '' })
+        marks.set(who, mark = { el, label: tag, idle: undefined, at: '' })
       }
       const at = `translate(${Math.round(x)}px, ${Math.round(y)}px)`
+      if (off !== mark.off) {
+        mark.off = off
+        mark.el.classList.toggle('edge', Boolean(off))
+        mark.el.title = off ? `Click to jump to ${nick(who)}` : ''
+        mark.label.textContent = off ? `${EDGE_ARROW[off]}${nick(who)}` : nick(who)
+      }
       if (at === mark.at) continue
       mark.at = at
       wake(mark)
@@ -245,13 +454,13 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     mark.el.classList.remove('resting')
     mark.idle = setTimeout(() => mark.el.classList.add('resting'), REST_MS)
   }
-  function tap(device: string): void {
+  function tap(device: string, ping = false): void {
     const mark = marks.get(device)
     if (!mark) return
     wake(mark)
-    const ring = h('i', { class: 'tap' })
+    const ring = h('i', { class: ping ? 'tap ping' : 'tap' })
     mark.el.append(ring)
-    setTimeout(() => ring.remove(), 600)
+    setTimeout(() => ring.remove(), ping ? 2400 : 600)
   }
 
   /** Whom "Follow" means: the person sharing, or for them the one who is here with them. */
@@ -280,18 +489,52 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       stage.prepend(sandbox.element)
       if (sandbox !== room.shown?.sandbox) return
       root.classList.remove('opening')
+      requests.querySelector('.away')?.remove()
       setAddress(sandbox.page.url)
       look = null
+      pendingSelection = null
+      hlBar.classList.add('hidden')
       if (sandbox.page.id !== lastPage?.id) hides = []
       tellOpened(sandbox.page)
+      applyViewportMatch()
       paint()
     },
     onMoved: at => setAddress(at.url),
-    onOpening: url => { root.classList.add('opening'); setAddress(url) },
+    onOpenFailed: () => {
+      setAddress(root.classList.contains('opening') ? shownBefore : shownUrl)
+      root.classList.remove('opening')
+    },
+    onAway: url => {
+      setAddress(root.classList.contains('opening') ? shownBefore : shownUrl)
+      root.classList.remove('opening')
+      addAway(url)
+    },
+    onOpening: url => {
+      if (!root.classList.contains('opening')) shownBefore = shownUrl
+      root.classList.add('opening')
+      setAddress(url)
+    },
     onAsk: addRequest,
     onAnswered: id => requests.querySelector(`[data-id="${CSS_escape(id)}"]`)?.remove(),
-    onNotice: notice,
+    onNotice: message => {
+      if (message.startsWith('You are watching only.') && !room.isHost && canWrite()) {
+        return notice(message, { label: 'Ask for control', run: () => handButton.click() })
+      }
+      if (message.startsWith('The others went to ') && room.solo) {
+        return notice(message, { label: 'Rejoin others', run: () => room.setSolo(false) })
+      }
+      notice(message)
+    },
+    onHeld: host => {
+      const site = personal.find(({ site: s }) => host === s || host.endsWith(`.${s}`))?.site
+      notice(`Parts of the page stay empty for others, because you are signed in at ${host}.`, site ? {
+        label: `Let others see ${site}`,
+        run: () => { room.lend(site, true); notice(`Others’ pages can now load from ${site}.`) },
+      } : undefined)
+    },
     onPersonal: sites => { personal = sites; paint() },
+    onTrusted: origins => { trustedOrigins = origins; paint() },
+    onNav: () => paintTabs(),
     onHides: next => {
       // Once for each: what is off a site stays off on its other pages.
       const at = new URL(room.page!.head.url).origin
@@ -308,20 +551,52 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     },
     onRefused: button => notice(`Answered a cookie box with “${button.slice(0, 40)}”.`),
     onMatch: (device, same) => {
-      if (same === false) notice(`${nick(device)} sees something else than you. “Bring everyone here” opens the page anew for all.`)
-      else if (same && tellSame) notice(`${nick(device)} sees the page as you do.`)
+      if (same === false) {
+        notice(`${nick(device)} sees something else than you.`, room.isHost
+          ? { label: 'Mirror my view', run: () => { room.setMirror(true); notice('Switched to Mirror mode so everyone sees your exact page.') } }
+          : { label: 'Bring everyone here', run: () => gatherButton.click() })
+      } else if (same && tellSamePage !== null && (tellSamePage === '' || tellSamePage === room.page?.head.id)) {
+        notice(`${nick(device)} sees the page as you do.`)
+        tellSamePage = null
+      }
       paint()
     },
     onPicking: box => {
       root.classList.toggle('picking', Boolean(box))
       aim.classList.toggle('hidden', !box)
+      pickBanner.classList.toggle('hidden', !box)
       if (box) Object.assign(aim.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` })
     },
     onLook: next => { look = next; paintLook() },
-    onMode: () => paint(),
+    onMode: () => { applyViewportMatch(); paint() },
     onPresence: () => paint(),
     onSpots: drawPointers,
     onTap: tap,
+    onDraw: (who, stroke) => renderStroke(who, stroke.id, stroke.pts, stroke.done),
+    onSelected: sel => {
+      pendingSelection = sel
+      hlBar.classList.toggle('hidden', !sel || Boolean(room.solo) || room.preparing)
+    },
+    onHighlight: (who, quote) => notice(`${nick(who)} highlighted: “${quote.slice(0, 70)}${quote.length > 70 ? '…' : ''}”`),
+    onHandoff: (from, url) => {
+      if (!canWrite() || room.isHost) return
+      const id = `handoff-${from}`
+      requests.querySelector(`[data-id="${CSS_escape(id)}"]`)?.remove()
+      const el = h('div', { class: 'request', role: 'alertdialog', 'aria-label': `${nick(from)} wants to hand off sharing`, 'data-id': id },
+        h('strong', {}, `${name(from)} wants to hand off sharing to you`),
+        h('p', {}, 'Start sharing from your computer — everyone and the shared shortlist stay right here.'),
+        h('div', { class: 'choices' },
+          button('Share my browser', 'Take over sharing from your computer', () => {
+            el.remove()
+            handoffUrl = url
+            handoffKeepRoom = true
+            offering = true
+            delete card.dataset.shows
+            paint()
+          }),
+          button('Not now', 'Decline handoff', () => el.remove())))
+      requests.append(el)
+    },
     onGather: device => notice(`${nick(device)} is showing you something. Scroll to look around by yourself.`),
     onHand: askForControl,
     onHostEnded: reason => {
@@ -365,18 +640,31 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     root.classList.toggle('live', live)
     root.setAttribute('aria-busy', String(!ready))
     const usable = (Boolean(room.solo) || (room.mayAct() && canWrite())) && Boolean(room.page) && (!room.preparing || room.isHost)
-    for (const el of form.elements) (el as HTMLInputElement | HTMLButtonElement).disabled = !usable
+    address.disabled = !usable
+    backButton.disabled = !usable || !room.canBack
+    forwardButton.disabled = !usable || !room.canForward
+    reloadButton.disabled = !usable
+    newTabButton.hidden = !live || Boolean(room.solo) || !usable || room.preparing || room.nav.tabs.length >= 8
     const host = live ? name(s!.host!) : ''
     const kept = s?.live ? ' · not recorded' : ' · recorded'
     if (!live) lastPage = null
     const alone = room.preparing && room.isHost
+    const followers = Object.keys(s?.seats ?? {}).filter(d => d !== me && room.isHere(d) && room.followMap.get(d) === me).length
+    const mirrorTag = room.mirror ? ' · mirroring' : ''
     status.textContent = !live ? '' : alone ? 'Only you see this. Answer cookie boxes, close pop-ups and sign in, then show it.'
-      : room.preparing ? `${host} is getting the page ready` : room.solo ? 'Just you: the others go on without this' : room.isHost ? (room.host ? `You are sharing${kept}` : 'Your companion is not connected')
-      : room.link === 'open' && room.isMember ? `${host} is sharing${room.mayAct() ? '' : ' · watching only'}${kept}`
+      : room.preparing ? `${host} is getting the page ready`
+      : room.filePickerBy ? `${nick(room.filePickerBy)} is picking files on their computer…`
+      : room.solo ? 'Just you: the others go on without this' : room.isHost ? (room.host ? `You are sharing${mirrorTag}${followers ? ` · ${followers} following` : ''}${kept}` : 'Your companion is not connected')
+      : room.link === 'open' && room.isMember ? `${host} is sharing${mirrorTag}${room.mayAct() ? '' : ' · watching only'}${kept}`
       : room.link === 'none' ? `${host} is sharing${kept}`
       : room.link === 'connecting' ? `Connecting to ${host}…` : `No direct connection to ${host}`
-    soloButton.hidden = !room.page || room.preparing
-    prepareButton.hidden = !room.isHost || !room.host || !room.page || room.preparing || Boolean(room.solo)
+    muteButton.hidden = !room.page
+    muteButton.setAttribute('aria-pressed', String(room.muted))
+    muteButton.title = room.muted ? 'Unmute videos on this page' : 'Mute videos on this page only for you'
+    muteButton.setAttribute('aria-label', muteButton.title)
+    muteButton.replaceChildren(icon(room.muted ? 'mute' : 'sound'))
+    soloButton.hidden = !room.page || room.preparing || room.mirror
+    prepareButton.hidden = !room.isHost || !room.host || !room.page || room.preparing || Boolean(room.solo) || room.mirror
     showButton.hidden = !alone || !room.page
     refuseButton.hidden = !alone || !room.host
     refuseButton.setAttribute('aria-pressed', String(room.refuses))
@@ -384,9 +672,19 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     root.classList.toggle('alone', alone)
     soloButton.setAttribute('aria-pressed', String(Boolean(room.solo)))
     root.classList.toggle('solo', Boolean(room.solo))
-    catchUpButton.hidden = !room.behind || Boolean(room.solo)
+    catchUpButton.hidden = !room.behind || Boolean(room.solo) || room.mirror
     peopleButton.hidden = !room.isMember
+    const pinCount = s?.pins?.length ?? 0
+    pinsButton.hidden = !live || !room.isMember || room.preparing
+    pinsButton.lastElementChild!.textContent = pinCount ? `Pins (${pinCount})` : 'Pins'
     const shared = live && Boolean(room.page) && !room.solo && !room.preparing
+    spotlightButton.hidden = !shared || !room.mayAct() || !canWrite()
+    spotlightButton.setAttribute('aria-pressed', String(room.spotlight))
+    drawButton.hidden = !shared || !room.isMember
+    drawButton.setAttribute('aria-pressed', String(drawing))
+    matchViewButton.hidden = !shared || room.isHost || !room.hostViewport
+    matchViewButton.setAttribute('aria-pressed', String(matchHostView))
+    bookmarkButton.hidden = !shared || !room.isMember || Boolean(s?.live) || !room.canRecord
     const whom = room.following ?? leader()
     followButton.hidden = !shared || !whom
     followButton.setAttribute('aria-pressed', String(Boolean(room.following)))
@@ -396,6 +694,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     gatherButton.hidden = !shared || !room.mayAct() || !canWrite() || present.length < 2
     handButton.hidden = !shared || room.isHost || room.mayAct() || !canWrite() || room.link !== 'open'
     paintFaces(present)
+    paintTabs()
     for (const el of requests.querySelectorAll<HTMLElement>('[data-id^="hand "]')) if (room.mayAct(el.dataset.id!.slice(5))) el.remove()
     recordingsButton.hidden = !recorded
     stopButton.hidden = !room.isHost
@@ -408,8 +707,70 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       card.classList.toggle('hidden', !shows)
     }
     status.dataset.state = !live ? '' : room.solo || alone ? 'solo' : (room.isHost ? room.host : room.link === 'open') ? 'on' : room.link === 'connecting' ? 'wait' : 'off'
-    if (!people.classList.contains('hidden')) paintPeople()
+    paintPeople()
+    if (!pins.classList.contains('hidden')) paintPins()
     paintLook()
+  }
+
+  let pinsShown = ''
+  function paintPins(): void {
+    const list = room.summary?.pins ?? []
+    const now = JSON.stringify([list, Boolean(room.page), room.mayAct(), canWrite()])
+    if (now === pinsShown) return
+    pinsShown = now
+    const mayOpen = room.mayAct() && canWrite()
+    const noteInput = h('input', { type: 'text', class: 'pin-note', placeholder: 'Optional note (e.g. “Best balcony!”)', maxlength: 120 }) as HTMLInputElement
+    const pinForm = h('form', { class: 'pin-form' },
+      noteInput,
+      h('button', { type: 'submit', class: 'primary' }, 'Pin this page'))
+    pinForm.addEventListener('submit', ev => {
+      ev.preventDefault()
+      void room.pinCurrent(noteInput.value.trim()).then(ok => {
+        if (ok) { noteInput.value = ''; notice('Pinned to the shared shortlist.') }
+      })
+    })
+    pins.replaceChildren(
+      pinForm,
+      ...(list.length ? list.slice().reverse().map(item => {
+        const voted = item.votes.includes(me)
+        return h('div', { class: 'pin-item' },
+          h('div', { class: 'pin-main' },
+            h('strong', {}, item.title),
+            item.note ? h('span', { class: 'small' }, item.note) : null,
+            h('span', { class: 'small' }, `Pinned by ${nick(item.by)}`)),
+          h('div', { class: 'pin-actions' },
+            button(`👍 ${item.votes.length}`, voted ? 'Remove your vote' : 'Vote for this option', () => void room.votePin(item.id)),
+            mayOpen ? button('Open', `Open ${item.title} in a shared tab`, () => { room.openTab(item.url); closePopovers() }) : null,
+            item.by === me || room.isHost ? button('×', `Remove ${item.title} from shortlist`, () => void room.unpin(item.id)) : null))
+      }) : [h('span', { class: 'small' }, 'Pin vacation rentals, flights, posts, or albums here to compare and vote together.')]),
+    )
+  }
+
+  let tabsShown = ''
+  function paintTabs(): void {
+    const tabs = room.nav.tabs
+    const visible = Boolean(room.summary?.host) && !room.solo && !room.preparing && tabs.length > 1
+    tabBar.classList.toggle('hidden', !visible)
+    if (!visible) return
+    const maySwitch = room.mayAct() && canWrite()
+    const key = JSON.stringify([tabs, maySwitch])
+    if (key === tabsShown) return
+    tabsShown = key
+    tabBar.replaceChildren(
+      ...tabs.map(t => h('div', { class: `tab${t.active ? ' active' : ''}`, role: 'tab', 'aria-selected': String(t.active) },
+        h('button', {
+          type: 'button', class: 'tab-pick', title: `${t.title} — ${t.url}`, disabled: !maySwitch && !t.active,
+          onclick: () => { if (!t.active) room.switchTab(t.id) },
+        }, t.title || t.url),
+        maySwitch && tabs.length > 1 ? h('button', {
+          type: 'button', class: 'tab-close', title: `Close ${t.title}`, 'aria-label': `Close ${t.title}`,
+          onclick: (ev: Event) => { ev.stopPropagation(); room.closeTab(t.id) },
+        }, icon('close')) : null)),
+      ...(maySwitch && tabs.length < 8 ? [h('button', {
+        type: 'button', class: 'tab-add', title: 'Open a new shared tab', 'aria-label': 'Open a new shared tab',
+        onclick: () => room.openTab(),
+      }, icon('plus'))] : []),
+    )
   }
 
   let facesShown = ''
@@ -434,24 +795,40 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       cleanButton.setAttribute('aria-expanded', 'false')
     }
     const items = (look?.leftovers ?? []).filter(i => i.text)
-    cleanButton.classList.toggle('found', items.length > 0)
+    const scrollLocked = Boolean(look?.scrollLocked)
+    cleanButton.classList.toggle('found', items.length > 0 || scrollLocked)
     // Only when something changed: a list that is open must not change under someone's hand.
-    const now = JSON.stringify([items, hides])
+    const now = JSON.stringify([items, hides, scrollLocked])
     if (now === cleanShown) return
     cleanShown = now
     leftovers.replaceChildren(
       button('Point at something', 'Point at something on the page to take it off for everyone', () => {
-        cleanButton.click()
-        room.pick(true)
+        closePopovers()
+        pickBannerText.textContent = 'Click anything on the page to hide it for everyone.'
+        room.pick(true, 'hide')
         root.classList.add('picking')
+        pickBanner.classList.remove('hidden')
         room.page?.sandbox.element.focus({ preventScroll: true })
         notice('Click what should go. Escape cancels.')
       }, 'pointer'),
-      ...(items.length ? [h('span', { class: 'small' }, look?.scrollLocked ? 'This lies over the page and keeps it from scrolling:' : 'This lies over the page:')] : []),
+      button('Blur something', 'Point at sensitive info (email, booking ref, balance) to blur it without breaking layout', () => {
+        closePopovers()
+        pickBannerText.textContent = 'Click anything on the page to blur it for everyone.'
+        room.pick(true, 'blur')
+        root.classList.add('picking')
+        pickBanner.classList.remove('hidden')
+        room.page?.sandbox.element.focus({ preventScroll: true })
+        notice('Click what to blur. Escape cancels.')
+      }, 'blur'),
+      ...(scrollLocked ? [button('Unlock scrolling', 'Allow scrolling again when an overlay froze the page', () => {
+        room.unlockScroll()
+        closePopovers()
+      }, 'unlock')] : []),
+      ...(items.length ? [h('span', { class: 'small' }, scrollLocked ? 'This lies over the page and keeps it from scrolling:' : 'This lies over the page:')] : []),
       ...items.map(item => h('div', { class: 'leftover' }, h('span', {}, item.text),
         button('Take off', `Take “${item.text}” off for everyone`, () => room.hide(item.selector, item.text)))),
-      ...(hides.length ? [h('span', { class: 'small' }, 'Taken off:')] : []),
-      ...hides.map(item => h('div', { class: 'leftover' }, h('span', {}, item.label || 'Something without words'),
+      ...(hides.length ? [h('span', { class: 'small' }, 'Taken off / blurred:')] : []),
+      ...hides.map(item => h('div', { class: 'leftover' }, h('span', {}, `${item.label || 'Something without words'}${item.mode === 'blur' ? ' (blurred)' : ''}`),
         button('Put back', `Put “${item.label}” back for everyone`, () => room.hide(item.selector, item.label, false)))),
     )
   }
@@ -475,24 +852,26 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
 
   function shareCard(reconnect: boolean): HTMLElement {
     if (!canWrite()) return h('div', { class: 'card' }, h('h3', {}, 'No one is sharing a browser'), h('p', {}, 'When someone does, the page appears here.'), recordingsLink())
-    const code = h('input', { class: 'code', inputmode: 'numeric', placeholder: '0000 0000', maxlength: 9, 'aria-label': 'Pairing code', autocomplete: 'one-time-code' }) as HTMLInputElement
+    const code = h('input', { class: 'code', inputmode: 'numeric', placeholder: '0000 0000', 'aria-label': 'Pairing code', autocomplete: 'one-time-code' }) as HTMLInputElement
+    // Clean up pasted strings such as "Code: 1234 5678" or trailing spaces.
+    code.addEventListener('input', () => {
+      const digits = code.value.replace(/\D/g, '').slice(0, 8)
+      const formatted = digits.length > 4 ? `${digits.slice(0, 4)} ${digits.slice(4)}` : digits
+      if (code.value !== formatted) code.value = formatted
+    })
     const port = h('input', { class: 'port', inputmode: 'numeric', value: '4174', 'aria-label': 'Port' }) as HTMLInputElement
     // An app may tell people a command of its own, which names no site.
     const names = !reconnect && command.includes(EXAMPLE)
-    const site = h('input', { class: 'site', type: 'text', inputmode: 'url', spellcheck: false, autocomplete: 'off', autocapitalize: 'off', placeholder: 'example.com', 'aria-label': 'Site to start with' }) as HTMLInputElement
+    const site = h('input', { class: 'site', type: 'text', inputmode: 'url', spellcheck: false, autocomplete: 'off', autocapitalize: 'off', placeholder: 'example.com', 'aria-label': 'Site to start with', value: handoffUrl }) as HTMLInputElement
     const signIn = h('select', { 'aria-label': 'Your account there' }, ...([['none', 'Signed out'], ['read-only', 'Signed in, only to look'], ['interactive', 'Signed in, and it may be used']] satisfies Array<[SignIn, string]>).map(([v, t]) => h('option', { value: v }, t))) as HTMLSelectElement
     const line = h('code', {}, command)
+    const launchBtn = button('Launch app', 'Open tendril automatically (needs `tendril share install-handler`)', () => {
+      const uri = shareUri(site.value || EXAMPLE, signIn.value as SignIn, Number(port.value) || 4174)
+      if (!uri) return notice('Enter a website first.')
+      window.location.href = uri
+      setTimeout(() => void probe(), 2000)
+    }, 'share')
     const signInNote = h('p', { class: 'small' })
-    const compose = (): void => {
-      const mode = signIn.value as SignIn
-      line.textContent = shareCommand(command, site.value, mode) ?? command
-      signInNote.textContent = mode === 'none' ? '' : `A window opens for you to sign in. Everyone here then sees what your account sees${mode === 'read-only' ? '. Posting and changing things there is blocked.' : ', and what others submit asks you first.'}`
-      if (mode !== 'none' && !shareCommand(command, site.value, mode)) signInNote.textContent = 'Name the site first.'
-    }
-    site.addEventListener('input', compose)
-    signIn.addEventListener('change', compose)
-    // Return here means "done with the address", not "share".
-    site.addEventListener('keydown', ev => { if (ev.key === 'Enter') ev.preventDefault() })
     const go = h('button', { type: 'submit', class: 'primary' }, 'Start sharing') as HTMLButtonElement
     const watch = h('input', { type: 'checkbox' }) as HTMLInputElement
     const way = (value: string, checked: boolean, title: string, text: string): HTMLElement => h('label', { class: 'way' },
@@ -501,6 +880,32 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       way('yes', true, 'Record it', room.canRecord ? 'The page and everything done on it are kept in this room’s history. Anyone who can read the room can play it back.' : 'Everything done on the page is kept in this room’s history. This app cannot keep the page itself, so it cannot be played back.'),
       way('no', false, 'Do not record', room.canGoLive ? 'Nothing goes into the history. It exists only between the people taking part, and ends when you stop.' : 'This room has no live connection between its members, which this needs.'))
     const recorded = (): boolean => (once.querySelector('input[value=yes]') as HTMLInputElement).checked
+    const compose = (): void => {
+      const mode = signIn.value as SignIn
+      line.textContent = shareCommand(command, site.value, mode) ?? command
+      signInNote.textContent = mode === 'none' ? '' : `A window opens for you to sign in. Everyone here then sees what your account sees${mode === 'read-only' ? '. Posting and changing things there is blocked.' : ', and what others submit asks you first.'}`
+      if (mode !== 'none' && !shareCommand(command, site.value, mode)) signInNote.textContent = 'Name the site first.'
+      // Signed-in accounts and private photo libraries default safely to unrecorded when live mode is available.
+      if (mode !== 'none' && room.canGoLive) (once.querySelector('input[value=no]') as HTMLInputElement).checked = true
+    }
+    site.addEventListener('input', compose)
+    signIn.addEventListener('change', compose)
+    // Return here means "done with the address", not "share".
+    site.addEventListener('keydown', ev => { if (ev.key === 'Enter') ev.preventDefault() })
+    const presets = names ? h('div', { class: 'presets' }, ...([
+      ['Plan a trip', 'airbnb.com', 'none'],
+      ['Maps', 'maps.google.com', 'none'],
+      ['Flights', 'google.com/travel/flights', 'none'],
+      ['Social feed', 'instagram.com', 'read-only'],
+      ['Photos', 'photos.google.com', 'interactive'],
+    ] satisfies Array<[string, string, SignIn]>).map(([labelText, target, mode]) =>
+      h('button', {
+        type: 'button', class: 'preset', onclick: () => {
+          site.value = target
+          signIn.value = mode
+          compose()
+        },
+      }, labelText))) : null
     const problem = h('p', { class: 'problem', role: 'alert' })
     const copy = (): void => {
       const failed = (): void => {
@@ -510,27 +915,52 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       if (!navigator.clipboard) return failed()
       navigator.clipboard.writeText(line.textContent!).then(() => notice('Copied'), failed)
     }
+    // Probe localhost to see if the companion is already running on this computer.
+    const detected = h('div', { class: 'detected hidden', role: 'status' })
+    const probe = async (): Promise<void> => {
+      const p = Number(port.value) || 4174
+      try {
+        const res = await fetch(`http://127.0.0.1:${p}/status`, { signal: AbortSignal.timeout(600) })
+        if (!res.ok) throw new Error('no')
+        const info = await res.json() as { ok?: boolean; url?: string; browser?: string; paired?: boolean }
+        if (!info.ok || destroyed) return
+        let hostText = ''
+        try { if (info.url) hostText = new URL(info.url).hostname } catch { /* ignore */ }
+        detected.replaceChildren(
+          h('strong', {}, 'Companion ready on this computer'),
+          h('span', {}, `${hostText ? ` (${hostText})` : ''} — enter the 8-digit code below.`),
+        )
+        detected.classList.remove('hidden')
+      } catch {
+        detected.classList.add('hidden')
+      }
+    }
+    void probe()
+    port.addEventListener('change', () => void probe())
     const el = h('form', { class: 'card' },
       h('h3', {}, reconnect ? 'Reconnect your browser' : 'Share a browser with everyone here'),
-      h('p', {}, reconnect ? 'The program on your computer still has the page. Enter the same code to go on.' : 'Look for a place to stay, find it on the map, go through a feed: everyone gets the same live page, sees where the others point, and can click and type. It loads through your computer and goes straight to the others.'),
+      h('p', {}, reconnect ? 'The program on your computer still has the page. Enter the same code to go on.' : 'Plan a trip, browse rentals and maps, review feeds, or help someone organize photos together: everyone gets the same live page, sees where others point, and can click and type.'),
+      detected,
       h('ol', {},
-        names ? h('li', {}, h('div', { class: 'where' }, h('label', {}, 'Start at ', site), h('label', {}, 'as ', signIn)), signInNote) : null,
-        h('li', {}, reconnect ? 'If it is no longer running, start it again: ' : 'Run this in a terminal on your computer:', h('div', { class: 'command' }, line, button('Copy', 'Copy the command', copy))),
+        names ? h('li', {}, h('div', { class: 'where' }, h('label', {}, 'Start at ', site), h('label', {}, 'as ', signIn)), presets, signInNote) : null,
+        h('li', {}, reconnect ? 'If it is no longer running, start it again: ' : 'Start the companion on your computer (1-click if installed, or run in terminal):', h('div', { class: 'command' }, line, button('Copy', 'Copy the command', copy), names ? launchBtn : null)),
         h('li', {}, 'Enter the code it prints: ', code, h('details', {}, h('summary', {}, 'Port'), port))),
       once,
       h('label', { class: 'option' }, watch, ' Others may only watch and point until I let them click and type'),
       roomIsPublic() === false ? null : h('label', { class: 'warn' }, h('input', { type: 'checkbox', required: true }), roomIsPublic()
         ? ' This room is public. Anyone who joins sees the page I share, and what is recorded stays readable for everyone.'
         : ' This room may be public. If it is, anyone who joins sees the page I share, and what is recorded stays readable for everyone.'),
-      h('p', { class: 'small' }, 'Only you see the page at first. Answer its cookie box, close what is in the way, sign in if you like, and then show it to everyone. They get it as you left it, with what you clicked and typed there. Pages you had open before it, and passwords, stay yours.'),
+      h('p', { class: 'small' }, 'Only you see the page at first. Answer its cookie box, close what is in the way, sign in if you like, and then show it to everyone. They get it as you left it. Passwords and card fields stay on your computer.'),
       go, problem, recordingsLink(),
-      h('p', { class: 'small' }, 'What you type into password and card fields is never sent or recorded, and only you can fill them in. If you sign in, what the site then shows is part of the page. You need Node.js 22 or later, and Chrome, Edge or Firefox to share.'))
+      h('details', { class: 'more-info' }, h('summary', {}, 'Privacy & requirements'),
+        h('p', { class: 'small' }, 'What you type into password and card fields is never sent or recorded, and only you can fill them in. If you sign in, what the site then shows is part of the page. You need Node.js 22 or later, and Chrome, Edge or Firefox to share.')))
+    if (handoffUrl) compose()
     el.addEventListener('submit', ev => {
       ev.preventDefault()
       go.disabled = true
       problem.textContent = ''
-      room.startHosting({ url: `ws://127.0.0.1:${Number(port.value) || 4174}`, code: code.value, newcomers: watch.checked ? 'viewer' : 'controller', label, record: recorded() })
-        .then(() => { offering = false; paint() }, (err: Error) => {
+      room.startHosting({ url: `ws://127.0.0.1:${Number(port.value) || 4174}`, code: code.value, newcomers: watch.checked ? 'viewer' : 'controller', label, record: recorded(), keepRoom: handoffKeepRoom })
+        .then(() => { offering = false; handoffUrl = ''; handoffKeepRoom = false; paint() }, (err: Error) => {
           problem.textContent = err.message
           go.disabled = false
         })
@@ -539,6 +969,22 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   }
 
   const CSS_escape = (s: string): string => globalThis.CSS.escape(s)
+
+  /** Better than the site's own refusal, which looks like a fault of the share. */
+  function addAway(url: string): void {
+    const { host } = new URL(url)
+    const close = (): void => el.remove()
+    const el = h('div', { class: 'request away', role: 'alertdialog', 'aria-label': `${host} can’t be shared` },
+      h('strong', {}, `${host} can’t be shared`),
+      h('p', {}, `The site does not let a shared browser in.${room.isHost ? ' If it asks something in the window that the companion opened, answer it there and try again.' : ''} In your own browser it opens as usual, only for you.`),
+      h('div', { class: 'choices' },
+        room.isHost ? button('Mirror my view instead', `Stream a live static view of ${host} from your browser`, () => { close(); room.setMirror(true, url) }, 'mirror') : null,
+        button('Open in my browser', `Open ${host} in a new tab, only for you`, () => { window.open(url, '_blank', 'noopener,noreferrer'); close() }),
+        room.solo || room.mayAct() ? button('Try again', `Ask ${host} again`, () => { close(); room.open(url) }) : null,
+        button('Close', 'Close', close)))
+    requests.querySelector('.away')?.remove()
+    requests.append(el)
+  }
 
   function addRequest(a: Approval): void {
     const decide = (decision: ApprovalDecision) => (): void => {
@@ -570,8 +1016,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   function paintPeople(): void {
     const seats = Object.entries(room.summary?.seats ?? {})
     const hosting = Boolean(room.isHost && room.host)
+    const currentOrigin = (() => { try { return room.page ? new URL(room.page.head.url).origin : '' } catch { return '' } })()
     // Only when something changed: a list that is open must not close under someone's hand.
-    const now = JSON.stringify([seats.map(([d, s]) => [d, name(d), s.role, room.isHere(d), room.matches.get(d)]), hosting, room.following, room.pointing, room.direct, personal, Boolean(room.page), Boolean(room.solo)])
+    const now = JSON.stringify([seats.map(([d, s]) => [d, name(d), s.role, room.isHere(d), room.matches.get(d), room.followMap.get(d)]), hosting, room.following, room.pointing, room.direct, room.mirror, room.compress, personal, trustedOrigins, currentOrigin, Boolean(room.page), Boolean(room.solo)])
     if (now === peopleShown) return
     peopleShown = now
     const rank = (d: string): number => (d === me ? 0 : d === room.summary?.host ? 1 : room.isHere(d) ? 2 : 3)
@@ -579,17 +1026,46 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       ? h('select', { 'aria-label': `What ${nick(device)} may do`, onchange: (ev: Event) => void setRole(device, (ev.target as HTMLSelectElement).value as SeatRole) },
         ...([['controller', 'Can click and type'], ['viewer', 'Watch only']] satisfies Array<[SeatRole, string]>).map(([v, t]) => h('option', { value: v, selected: v === seat.role }, t)))
       : h('span', { class: 'small' }, device === room.summary?.host ? 'shares the page' : seat.role === 'viewer' ? 'watches' : 'can click and type')
+    const followBadge = (device: string): HTMLElement | null => {
+      if (device === me || !room.isHere(device)) return null
+      const target = room.followMap.get(device)
+      if (!target) return null
+      return h('span', { class: 'small' }, target === me ? 'following you' : `following ${nick(target)}`)
+    }
+    const currentHost = currentOrigin ? new URL(currentOrigin).hostname : ''
     people.replaceChildren(
       ...seats.sort(([a], [b]) => rank(a) - rank(b)).map(([device, seat]) => h('div', { class: 'person' }, avatar(device),
         h('label', {}, h('span', { class: 'name' }, device === me ? `${nick(device)} (you)` : name(device)), ' ', role(device, seat)),
+        followBadge(device),
         hosting && room.matches.has(device) ? h('span', { class: 'small' }, room.matches.get(device) ? 'sees what you see' : 'sees something else') : null,
         device === me || !room.page || room.solo ? null : !room.isHere(device) ? h('span', { class: 'small' }, 'away')
-          : button(room.following === device ? 'Following' : 'Follow', room.following === device ? `Stop following ${nick(device)}` : `Scroll along with ${nick(device)}`, () => room.follow(room.following === device ? null : device)))),
+          : button(room.following === device ? 'Following' : 'Follow', room.following === device ? `Stop following ${nick(device)}` : `Scroll along with ${nick(device)}`, () => room.follow(room.following === device ? null : device)),
+        hosting && device !== me && room.isHere(device) ? button('Hand off', `Invite ${nick(device)} to take over sharing`, () => {
+          room.handoffTo(device)
+          notice(`Invited ${nick(device)} to take over sharing.`)
+        }) : null)),
       ...(seats.length < 2 ? [h('span', { class: 'small' }, 'No one else is here yet.')] : []),
       h('label', { class: 'setting' }, h('input', { type: 'checkbox', checked: room.pointing, onchange: (ev: Event) => room.setPointing((ev.target as HTMLInputElement).checked) }), ' The others see where I point'),
-      ...(hosting ? [h('label', { class: 'setting', title: 'Saves your upload. The site then sees their internet addresses, and which app they use. What needs your cookies still goes through you.' },
-        h('input', { type: 'checkbox', checked: room.direct, onchange: (ev: Event) => room.setDirect((ev.target as HTMLInputElement).checked) }),
-        ' Others load public parts of the page straight from the site')] : []),
+      ...(hosting ? [
+        h('label', { class: 'setting', title: 'Saves your upload. The site then sees their internet addresses, and which app they use. What needs your cookies still goes through you.' },
+          h('input', { type: 'checkbox', checked: room.direct, onchange: (ev: Event) => room.setDirect((ev.target as HTMLInputElement).checked) }),
+          ' Others load public parts of the page straight from the site'),
+        h('label', { class: 'setting', title: 'Streams your exact live page without running site scripts on guests’ tabs. Great for personalized social feeds and strict sites.' },
+          h('input', { type: 'checkbox', checked: room.mirror, onchange: (ev: Event) => room.setMirror((ev.target as HTMLInputElement).checked) }),
+          ' Mirror my exact view (for strict sites & social feeds)'),
+        h('label', { class: 'setting', title: 'Downscales large >250kB photos to crisp WebP before sending. Saves up to 90% upload on 4K photo libraries.' },
+          h('input', { type: 'checkbox', checked: room.compress, onchange: (ev: Event) => room.setCompress((ev.target as HTMLInputElement).checked) }),
+          ' Data saver: compress large photos before sending'),
+      ] : []),
+      ...(hosting && currentOrigin && !trustedOrigins.includes(currentOrigin) ? [h('label', { class: 'setting', title: 'Helpful when someone is actively helping you organize photos or book a trip here. You can turn this off anytime.' },
+        h('input', { type: 'checkbox', checked: false, onchange: (ev: Event) => room.trustOrigin(currentOrigin, (ev.target as HTMLInputElement).checked) }),
+        ` Allow others to submit on ${currentHost} without asking`)] : []),
+      ...(hosting && trustedOrigins.length ? [
+        h('span', { class: 'small' }, 'Allowed without asking:'),
+        ...trustedOrigins.map(origin => h('div', { class: 'leftover' },
+          h('span', {}, (() => { try { return new URL(origin).hostname } catch { return origin } })()),
+          button('Revoke', `Ask again before others submit to ${origin}`, () => room.trustOrigin(origin, false)))),
+      ] : []),
       ...personal.map(({ site, open }) => h('label', { class: 'setting', title: 'Their pages then load fully. Someone who tampers with their own could read anything your account shows there.' },
         h('input', { type: 'checkbox', checked: open, onchange: (ev: Event) => room.lend(site, (ev.target as HTMLInputElement).checked) }),
         ` Others’ pages may load from ${site} with your account`)))
@@ -630,7 +1106,9 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     destroy() {
       if (destroyed) return
       destroyed = true
+      resizeObserver?.disconnect()
       for (const { idle } of marks.values()) clearTimeout(idle)
+      for (const { timer } of strokes.values()) if (timer) clearTimeout(timer)
       replay?.close()
       room.close()
       root.remove()
