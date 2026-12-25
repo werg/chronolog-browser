@@ -10,8 +10,8 @@ import type { PeerLinks } from './peers.js'
 import { Room, newId, type PersonalSite, type RoomSession } from './room.js'
 import { replayView } from './replay-view.js'
 import { exportBoardCsv, exportBoardJson, filterBoardCards, scoreOfCard, sortBoardCards, type BoardSortBy } from '../shared/board.js'
-import { BUILT_IN_SHARED_LENSES, decodeSharedLens, encodeSharedLens } from '../shared/lenses.js'
-import type { Anchor, Approval, ApprovalDecision, Hide, SeatRole, SharedLens } from '../types.js'
+import { BUILT_IN_SHARED_LENSES, decodeSharedLens, encodeSharedLens, inspectSharedLensCapabilities, verifySharedLensSignature } from '../shared/lenses.js'
+import type { Anchor, Approval, ApprovalDecision, CanvasFrame, Hide, SeatRole, SharedLens } from '../types.js'
 import CSS from './embed.css'
 
 export interface PageSession extends RoomSession {
@@ -168,6 +168,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   const boardPanel = h('div', { class: 'board hidden', role: 'region', 'aria-label': 'Multi-tab Synthesis Board' })
   let boardSort: BoardSortBy = 'votes'
   let boardQuery = ''
+  let boardExpanded = false
   const boardButton = button('Board', 'Multi-tab comparison board: clip cards from different sites, sort by price/rating/votes, and jump back', () => {
     const opening = boardPanel.classList.contains('hidden')
     closePopovers('board')
@@ -608,6 +609,20 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
       if (box) Object.assign(aim.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` })
     },
     onLook: next => { look = next; paintLook() },
+    onGuardConfirm: ({ id, guard, label: elLabel }) => {
+      requests.querySelector(`[data-id="${CSS_escape(id)}"]`)?.remove()
+      const el = h('div', { class: 'request', role: 'alertdialog', 'aria-label': 'Confirm protected action', 'data-id': id },
+        h('strong', {}, 'Protected action (Shared Lens Guard)'),
+        h('p', {}, `${guard.message}${elLabel ? ` (“${elLabel}”)` : ''}`),
+        h('div', { class: 'choices' },
+          button('Cancel', 'Cancel this action', () => { el.remove(); room.replyGuard(id, false) }),
+          button('Allow once', 'Proceed with this action once', () => { el.remove(); room.replyGuard(id, true) })))
+      requests.append(el)
+      el.querySelector('button')?.focus()
+    },
+    onExtensionHostInput: (sessionId, input) => {
+      window.postMessage({ __cb_ext_host_input: true, sessionId, input }, '*')
+    },
     onMode: () => { applyViewportMatch(); paint() },
     onPresence: () => paint(),
     onSpots: drawPointers,
@@ -760,56 +775,133 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     paintLook()
   }
 
+  // ---- Zero-CLI Direct Room-Tab Extension Hosting Bridge ----
+  const announceRoomToExtension = (): void => {
+    try {
+      window.postMessage({ __cb_room_ready: true, roomId: topic, roomUrl: location.href, title: document.title }, '*')
+    } catch { /* ignore */ }
+  }
+  const onExtHostMessage = (ev: MessageEvent): void => {
+    if (destroyed || ev.source !== window) return
+    const d = ev.data as Record<string, unknown> | null
+    if (!d || d.__cb_ext_host !== true) return
+    if (d.type === 'probe') return announceRoomToExtension()
+    if (d.type === 'session-started') {
+      notice(`Extension-native tab hosting started (${String(d.hostTitle || d.hostUrl || 'tab')}) — zero CLI required.`)
+    } else if (d.type === 'session-stopped') {
+      room.stopExtensionHost(String(d.sessionId ?? ''))
+      notice('Extension-native tab hosting stopped.')
+    } else if (d.type === 'snapshot' && d.snapshot && typeof d.snapshot === 'object') {
+      const snap = d.snapshot as { url: string; title?: string; html: string; viewport?: { w: number; h: number }; canvasFrames?: CanvasFrame[]; incremental?: boolean; patches?: Array<{ selector: string; text?: string; attrs?: Record<string, string | null> }> }
+      room.acceptExtensionSnapshot(String(d.sessionId ?? 'ext'), snap)
+    }
+  }
+  window.addEventListener('message', onExtHostMessage)
+  announceRoomToExtension()
+
   let lensesShown = ''
+  function openLensTrustModal(lens: SharedLens): void {
+    const info = inspectSharedLensCapabilities(lens)
+    const id = `lens-trust-${lens.id}`
+    requests.querySelector(`[data-id="${CSS_escape(id)}"]`)?.remove()
+    const sigStatus = h('span', { class: 'small' }, info.signed ? `Signed (${lens.signature?.alg}${lens.signature?.keyId ? ` · key ${lens.signature.keyId.slice(0, 12)}` : ''}) — paste publisher PEM to verify` : 'Unsigned lens (review capabilities carefully)')
+    const keyInput = info.signed ? h('input', { type: 'text', class: 'pin-note', placeholder: 'Optional SPKI PEM public key to verify Ed25519 signature' }) as HTMLInputElement : null
+    if (keyInput) {
+      keyInput.addEventListener('change', () => {
+        const pem = keyInput.value.trim()
+        if (!pem) return
+        void verifySharedLensSignature(lens, pem).then(res => {
+          sigStatus.textContent = res.verified ? '✓ Ed25519 signature verified via Web Crypto' : `✗ Signature verification failed (${res.reason || 'invalid'})`
+        })
+      })
+    }
+    const badgeRow = h('div', { class: 'lens-badges' }, ...info.badges.map(b => h('span', { class: `lens-badge risk-${b.risk}` }, b.label)))
+    const el = h('div', { class: 'request', role: 'alertdialog', 'aria-label': `Review Web Lens ${lens.name}`, 'data-id': id },
+      h('strong', {}, `Review Web Lens: ${lens.name}`),
+      h('p', {}, lens.description || 'Custom Web Lens'),
+      badgeRow,
+      sigStatus,
+      keyInput,
+      h('div', { class: 'choices' },
+        button('Preview for me', 'Preview this lens locally without applying to others', () => {
+          room.previewLensLocal(lens)
+          notice(`Previewing “${lens.name}” locally (only you see it).`)
+        }),
+        button('Apply for everyone', 'Apply this lens for everyone in the room', () => {
+          el.remove()
+          void room.applyLens({ ...lens, enabled: true }).then(ok => {
+            if (ok) notice(`Applied shared lens “${lens.name}” for everyone.`)
+          })
+        }),
+        button('Cancel', 'Dismiss lens review', () => el.remove())))
+    requests.append(el)
+    el.querySelector('button')?.focus()
+  }
+
   function paintLenses(): void {
     const current = room.summary?.lenses ?? []
-    const key = JSON.stringify([current, canWrite()])
+    const key = JSON.stringify([current, canWrite(), room.mayAct()])
     if (key === lensesShown) return
     lensesShown = key
     const byId = new Map<string, SharedLens>(current.map(l => [l.id, l]))
-    const shareInput = h('input', { type: 'text', class: 'pin-note', placeholder: 'Paste vitamin-lens://v1/… link to apply for everyone' }) as HTMLInputElement
-    const importForm = h('form', { class: 'pin-form' }, shareInput, h('button', { type: 'submit', class: 'primary' }, 'Apply'))
+    const shareInput = h('input', { type: 'text', class: 'pin-note', placeholder: 'Paste vitamin-lens://v1/… link to audit & apply' }) as HTMLInputElement
+    const importForm = h('form', { class: 'pin-form' }, shareInput, h('button', { type: 'submit', class: 'primary' }, 'Inspect'))
     importForm.addEventListener('submit', ev => {
       ev.preventDefault()
       const decoded = decodeSharedLens(shareInput.value.trim())
       if (!decoded) return notice('Could not decode that Web Lens link.')
-      void room.applyLens({ ...decoded, enabled: true }).then(ok => {
-        if (ok) { shareInput.value = ''; notice(`Applied shared lens “${decoded.name}” for everyone.`) }
-      })
+      shareInput.value = ''
+      closePopovers()
+      openLensTrustModal(decoded)
+    })
+    const syncVitaminBtn = button('Sync from Vitamin', 'Pull lenses from local Vitamin Browser daemon (127.0.0.1:47821)', () => {
+      void fetch('http://127.0.0.1:47821/v1/sliverback/lenses', { signal: AbortSignal.timeout(2000) })
+        .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((data: { lenses?: Array<{ lens?: SharedLens; enabled?: boolean }> }) => {
+          const found = (data.lenses ?? []).filter(x => x.lens && x.enabled)
+          if (!found.length) return notice('Connected to Vitamin, but no lenses are currently enabled there.')
+          for (const item of found) if (item.lens) void room.applyLens({ ...item.lens, enabled: true })
+          notice(`Synced ${found.length} active lens(es) from Vitamin Browser.`)
+        })
+        .catch(() => notice('Local Vitamin daemon not reachable on 127.0.0.1:47821 (paste a vitamin-lens:// link instead).'))
     })
     const customLenses = current.filter(l => !BUILT_IN_SHARED_LENSES.some(b => b.id === l.id))
+    const mayEdit = room.mayAct() && canWrite()
     const row = (preset: SharedLens, removable: boolean): HTMLElement => {
       const liveLens = byId.get(preset.id)
       const on = Boolean(liveLens?.enabled)
       const effective = liveLens ?? preset
+      const caps = inspectSharedLensCapabilities(effective)
       return h('div', { class: 'pin-item' },
         h('div', { class: 'pin-main' },
           h('strong', {}, `${effective.name}${on ? ' · active' : ''}`),
-          h('span', { class: 'small' }, effective.description)),
+          h('span', { class: 'small' }, effective.description),
+          h('div', { class: 'lens-badges' }, ...caps.badges.map(b => h('span', { class: `lens-badge risk-${b.risk}` }, b.label)))),
         h('div', { class: 'pin-actions' },
-          button(on ? 'Off' : 'On', on ? `Disable ${effective.name} for everyone` : `Enable ${effective.name} for everyone`, () => {
+          mayEdit ? button(on ? 'Off' : 'On', on ? `Disable ${effective.name} for everyone` : `Enable ${effective.name} for everyone`, () => {
             if (liveLens) void room.toggleLens(effective.id, !on)
             else void room.applyLens({ ...preset, enabled: true })
-          }),
+          }) : null,
           button('Copy link', `Copy vitamin-lens:// share link to keep ${effective.name} in Vitamin Browser`, () => {
             const link = encodeSharedLens(effective)
             void navigator.clipboard?.writeText(link).then(() => notice(`Copied ${effective.name} link for Vitamin Browser.`)).catch(() => notice(link))
           }),
-          removable ? button('×', `Remove ${effective.name}`, () => void room.removeLens(effective.id)) : null))
+          mayEdit && removable ? button('×', `Remove ${effective.name}`, () => void room.removeLens(effective.id)) : null))
     }
     lensesPanel.replaceChildren(
-      h('strong', {}, 'Shared Web Lenses (Co-Adapted View)'),
-      h('span', { class: 'small' }, 'Every participant immediately sees active lenses. Copy any lens link to keep it in Vitamin Browser after the call.'),
+      h('div', { class: 'board-bar' }, h('strong', {}, 'Shared Web Lenses (Co-Adapted View)'), ...(mayEdit ? [syncVitaminBtn] : [])),
+      h('span', { class: 'small' }, 'Every participant sees active lenses immediately. Inspect capability badges before applying external links.'),
       ...BUILT_IN_SHARED_LENSES.map(p => row(p, false)),
       ...customLenses.map(c => row(c, true)),
-      ...(canWrite() ? [importForm] : []),
+      ...(mayEdit ? [importForm] : []),
     )
   }
 
   let boardShown = ''
   function paintBoard(): void {
     const raw = room.summary?.board ?? []
-    const key = JSON.stringify([raw, boardSort, boardQuery, Boolean(room.page), room.mayAct(), canWrite()])
+    boardPanel.classList.toggle('expanded', boardExpanded)
+    const key = JSON.stringify([raw, boardSort, boardQuery, boardExpanded, Boolean(room.page), room.mayAct(), canWrite()])
     if (key === boardShown) return
     boardShown = key
     const shown = sortBoardCards(filterBoardCards(raw, { query: boardQuery }), boardSort)
@@ -835,6 +927,11 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
         room.page?.sandbox.element.focus({ preventScroll: true })
         notice('Click any card to clip it to the Synthesis Board. Escape cancels.')
       }, 'plus'),
+      button(boardExpanded ? 'Compact' : 'Side-by-side', 'Toggle full-stage side-by-side comparison grid', () => {
+        boardExpanded = !boardExpanded
+        boardShown = ''
+        paintBoard()
+      }, 'fit'),
       searchInput,
       sortSel,
       ...(raw.length ? [
@@ -842,24 +939,34 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
         button('JSON', 'Export comparison board as JSON', () => download('synthesis-board.json', exportBoardJson(shown), 'application/json')),
       ] : []),
     )
-    boardPanel.replaceChildren(
-      h('strong', {}, 'Synthesis Board (Cross-Site Compare)'),
-      toolbar,
+    const cardsGrid = h('div', { class: boardExpanded ? 'board-grid' : 'board-list' },
       ...(shown.length ? shown.map(card => {
         const score = scoreOfCard(card)
         const myVote = card.votes?.[me]
         const meta = [card.site, card.price, card.rating !== undefined ? `★ ${card.rating}` : ''].filter(Boolean).join(' · ')
+        const attrEntries = Object.entries(card.attributes ?? {}).slice(0, 6)
         return h('div', { class: 'board-card' },
+          card.image ? h('img', { class: 'board-thumb', src: card.image, alt: card.title, loading: 'lazy', referrerpolicy: 'no-referrer' }) : null,
           h('div', { class: 'pin-main' },
             h('strong', {}, card.title),
             meta ? h('span', { class: 'small' }, meta) : null,
+            attrEntries.length ? h('div', { class: 'lens-badges' }, ...attrEntries.map(([k, v]) => h('span', { class: 'lens-badge risk-low' }, `${k}: ${v}`))) : null,
             card.snippet ? h('span', { class: 'small' }, card.snippet.slice(0, 120)) : null,
             card.notes ? h('span', { class: 'small' }, `Note: ${card.notes}`) : null),
           h('div', { class: 'pin-actions' },
             button(`▲ ${score}`, myVote === 1 ? 'Remove upvote' : 'Upvote', () => void room.voteBoardCard(card.id, 1)),
+            button('Note', 'Add or edit shared comparison note', () => {
+              const nextNote = window.prompt(`Shared note for “${card.title}”:`, card.notes || '')
+              if (nextNote !== null) void room.noteBoardCard(card.id, nextNote.trim())
+            }),
             button('Jump', 'Jump back to this item on its source tab', () => { room.jumpToBoardCard(card); closePopovers() }),
             card.addedBy === me || room.isHost ? button('×', `Remove ${card.title}`, () => void room.removeBoardCard(card.id)) : null))
       }) : [h('span', { class: 'small' }, 'Click “Clip card” to pull rentals, flights, restaurants, or posts from different tabs into one side-by-side comparison board.')]),
+    )
+    boardPanel.replaceChildren(
+      h('strong', {}, 'Synthesis Board (Cross-Site Compare)'),
+      toolbar,
+      cardsGrid,
     )
   }
 
@@ -1257,6 +1364,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
     destroy() {
       if (destroyed) return
       destroyed = true
+      window.removeEventListener('message', onExtHostMessage)
       resizeObserver?.disconnect()
       for (const { idle } of marks.values()) clearTimeout(idle)
       for (const { timer } of strokes.values()) if (timer) clearTimeout(timer)

@@ -3,7 +3,7 @@
 import { h } from './dom.js'
 import { Player } from './recording.js'
 import type { Room } from './room.js'
-import { exportWorkflowFromLog, workflowToSkillMarkdown } from '../shared/workflow-export.js'
+import { exportMultiPageWorkflow, exportWorkflowFromLog, workflowToSkillMarkdown } from '../shared/workflow-export.js'
 import type { MomentMark, PageOp, PageRecord } from '../types.js'
 
 const quote = (text: string | undefined): string => (text ? ` “${text.length > 40 ? `${text.slice(0, 40)}…` : text}”` : '')
@@ -90,21 +90,37 @@ export function replayView({ room, name, onClose }: { room: Room; name(device: s
     }
     const exportSkillBtn = h('button', {
       type: 'button',
-      title: 'Export this recorded walkthrough as a parameterized Vitamin/Sliverback SKILL.md + workflow JSON',
+      title: 'Export this recorded page as a parameterized Vitamin/Sliverback SKILL.md + workflow JSON (with causal request mutation gates)',
       onclick: () => {
         const hostName = (() => { try { return new URL(record.url).hostname.replace(/[^a-z0-9.-]/gi, '_') } catch { return 'session' } })()
-        const wf = exportWorkflowFromLog({ title: `${record.title || hostName} workflow`, startUrl: record.url, ops })
+        const wf = exportWorkflowFromLog({ title: `${record.title || hostName} workflow`, startUrl: record.url, ops, requests: recording.requests })
         downloadText(`${hostName}.workflow.json`, JSON.stringify(wf, null, 2) + '\n', 'application/json')
         downloadText(`${hostName}.SKILL.md`, workflowToSkillMarkdown(wf), 'text/markdown')
-        caption.textContent = `Exported ${wf.steps.length} workflow step(s) as ${hostName}.workflow.json & ${hostName}.SKILL.md`
+        caption.textContent = `Exported ${wf.steps.length} step(s) with ${recording.requests.length} causal request(s) as ${hostName}.workflow.json & ${hostName}.SKILL.md`
       },
     }, 'Export Skill')
+    const exportJourneyBtn = pages.length > 1 ? h('button', {
+      type: 'button',
+      title: `Export all ${pages.length} recorded pages as one multi-page journey SKILL.md + workflow JSON`,
+      onclick: async () => {
+        caption.textContent = `Loading ${pages.length} chapters for journey export…`
+        const loaded = await Promise.all(pages.map(async p => {
+          const rec = p.id === record.id && p.atMs === record.atMs ? recording : await room.load(p).catch(() => null)
+          return rec ? { title: p.title, url: p.url, ops: rec.ops, requests: rec.requests } : null
+        }))
+        const chapters = loaded.filter((c): c is NonNullable<typeof c> => c !== null)
+        const wf = exportMultiPageWorkflow({ title: `Multi-page journey (${chapters.length} pages)`, chapters })
+        downloadText('journey.workflow.json', JSON.stringify(wf, null, 2) + '\n', 'application/json')
+        downloadText('journey.SKILL.md', workflowToSkillMarkdown(wf), 'text/markdown')
+        caption.textContent = `Exported ${chapters.length}-page journey (${wf.steps.length} steps) as journey.workflow.json & journey.SKILL.md`
+      },
+    }, `Export Journey (${pages.length})`) : null
     body.replaceChildren(
       ...(chapters ? [chapters] : []),
       ...(markBar ? [markBar] : []),
       screen,
       h('div', { class: 'replay-bar' }, h('button', { type: 'button', onclick: () => void list().catch(failed) }, 'All recordings'),
-        h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, exportSkillBtn, caption),
+        h('button', { type: 'button', 'aria-label': 'One step back', onclick: step(-1) }, '‹'), play, h('button', { type: 'button', 'aria-label': 'One step on', onclick: step(1) }, '›'), line, speed, exportSkillBtn, ...(exportJourneyBtn ? [exportJourneyBtn] : []), caption),
     )
     const made: Player = player = new Player(recording, {
       onFrame: element => screen.append(element),

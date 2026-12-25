@@ -92,9 +92,9 @@ export default {
       return ok({ marks: [...s.marks, mark].slice(-MAX_MARKS) });
     }
 
-    // Shared multiplayer Web Lenses: apply, toggle, or remove adaptations for everyone in the room.
+    // Shared multiplayer Web Lenses: controllers/host may apply, toggle, or remove adaptations for everyone.
     if (cmd === 'lens') {
-      if (!has(s.seats, author) && author !== s.host) return no('seat_required');
+      if (!mayAct(s, author)) return no('seat_required');
       const action = text(input.action, 20) || 'upsert';
       const id = text(input.id || (input.lens && input.lens.id), 80);
       if (!id) return no('invalid_lens');
@@ -157,6 +157,9 @@ export default {
         ...(raw.image ? { image: text(raw.image, 2048) } : {}),
         ...(raw.snippet ? { snippet: text(raw.snippet, 300) } : {}),
         ...(raw.anchor && typeof raw.anchor === 'object' ? { anchor: raw.anchor } : {}),
+        ...(raw.attributes && typeof raw.attributes === 'object' ? {
+          attributes: Object.fromEntries(Object.entries(raw.attributes).slice(0, 12).map(([k, v]) => [text(k, 40), text(String(v ?? ''), 100)]).filter(([k, v]) => k && v)),
+        } : {}),
         tags: Array.isArray(raw.tags) ? raw.tags.slice(0, 8).map(t => text(t, 40)).filter(Boolean) : [],
         notes: text(raw.notes, 300),
         votes: { [author]: 1 },

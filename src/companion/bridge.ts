@@ -71,6 +71,7 @@ export interface ExtHostInput {
 
 interface ExtHostSession {
   sessionId: string
+  token: string
   tabId: number
   url: string
   title: string
@@ -84,6 +85,19 @@ interface ExtHostSession {
 
 const MAX_EXTENSION_BODY = 16 * 1024 * 1024
 const EXT_ORIGIN = /^(?:chrome-extension|moz-extension|safari-web-extension):\/\/|^http:\/\/(127\.0\.0\.1|localhost)(:|$)/
+
+function safeEqualToken(given: string, expected: string): boolean {
+  const a = Buffer.from(given, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  if (!a.length || a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
+function readBearerToken(req: http.IncomingMessage): string {
+  const auth = String(req.headers.authorization ?? '').trim()
+  if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, '').trim()
+  return ''
+}
 
 /** Emits `tab` (Tab), `frame` (Frame), `share-tab` (SharedTabPayload), `ext-host-session`, `ext-host-snapshot`, `ext-host-stop`, `gone`, and `locked`. */
 export class Bridge extends EventEmitter {
@@ -149,19 +163,29 @@ export class Bridge extends EventEmitter {
       }
     }
 
-    // ---- Zero-Playwright Extension-Native Hosting Endpoints ----
+    // ---- Zero-Playwright Extension-Native Hosting Endpoints (Authenticated) ----
     if (pathname.startsWith('/v1/ext-host/') && okHost && (!origin || EXT_ORIGIN.test(origin))) {
       allowCors('GET, POST, OPTIONS')
       if (req.method === 'OPTIONS') return res.writeHead(204).end()
 
+      const bearer = readBearerToken(req)
+      const normalizedCode = bearer.replace(/\D/g, '')
+      const matchesPairingCode = safeEqualToken(bearer, this.code) || (normalizedCode.length === 8 && safeEqualToken(normalizedCode, this.code))
+
       if (pathname === '/v1/ext-host/session' && req.method === 'POST') {
+        if (!matchesPairingCode) {
+          res.setHeader('content-type', 'application/json')
+          return res.writeHead(401).end(JSON.stringify({ ok: false, error: 'pairing_code_required' }))
+        }
         return readJson(body => {
           const url = String(body.url ?? '')
           if (url && !/^https?:\/\//i.test(url)) return void res.writeHead(400).end()
           const sessionId = `ext_${randomBytes(6).toString('hex')}`
+          const token = randomBytes(24).toString('base64url')
           const vp = body.viewport && typeof body.viewport === 'object' ? body.viewport as { w: number; h: number } : null
           const session: ExtHostSession = {
             sessionId,
+            token,
             tabId: Number(body.tabId) || 0,
             url,
             title: String(body.title ?? ''),
@@ -175,15 +199,18 @@ export class Bridge extends EventEmitter {
           this.extSessions.set(sessionId, session)
           this.emit('ext-host-session', { sessionId, tabId: session.tabId, url: session.url, title: session.title, viewport: session.viewport })
           res.setHeader('content-type', 'application/json')
-          res.end(JSON.stringify({ ok: true, sessionId, ...(session.roomUrl ? { roomUrl: session.roomUrl } : {}), pollIntervalMs: 300 }))
+          res.end(JSON.stringify({ ok: true, sessionId, token, ...(session.roomUrl ? { roomUrl: session.roomUrl } : {}), pollIntervalMs: 300 }))
         })
       }
+
+      const authorizeSession = (session: ExtHostSession): boolean => matchesPairingCode || safeEqualToken(bearer, session.token)
 
       if (pathname === '/v1/ext-host/snapshot' && req.method === 'POST') {
         return readJson(body => {
           const sessionId = String(body.sessionId ?? '')
           const session = this.extSessions.get(sessionId)
           if (!session || session.stopped) return void res.writeHead(404).end()
+          if (!authorizeSession(session)) return void res.writeHead(401).end()
           const url = String(body.url ?? session.url)
           if (!/^https?:\/\//i.test(url)) return void res.writeHead(400).end()
           const snap: ExtHostSnapshot = {
@@ -223,6 +250,7 @@ export class Bridge extends EventEmitter {
         const since = Math.max(0, Number(parsedUrl.searchParams.get('since') ?? 0) || 0)
         const session = this.extSessions.get(sessionId)
         if (!session) return res.writeHead(404).end()
+        if (!authorizeSession(session)) return res.writeHead(401).end()
         const pending = session.inputs.filter(i => i.seq >= since)
         if (since > 0 && session.inputs.length > 64) {
           session.inputs = session.inputs.filter(i => i.seq >= since)
@@ -244,6 +272,7 @@ export class Bridge extends EventEmitter {
           const reason = String(body.reason ?? 'user-stopped')
           const session = this.extSessions.get(sessionId)
           if (session) {
+            if (!authorizeSession(session)) return void res.writeHead(401).end()
             session.stopped = true
             this.extSessions.delete(sessionId)
             this.emit('ext-host-stop', { sessionId, reason })

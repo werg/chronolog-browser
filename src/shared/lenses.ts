@@ -8,6 +8,22 @@ export interface LensActionGuard {
   message: string
 }
 
+export interface LensBadgeRule {
+  id: string
+  selector: string
+  extract?: 'price' | 'rating' | 'text'
+  prefix?: string
+  label?: string
+  bg?: string
+  color?: string
+}
+
+export interface LensCapabilityBadge {
+  id: string
+  label: string
+  risk: 'low' | 'medium' | 'high'
+}
+
 export interface SharedLens {
   id: string
   name: string
@@ -19,6 +35,7 @@ export interface SharedLens {
   hides?: string[]
   blurs?: string[]
   actionGuards?: LensActionGuard[]
+  badges?: LensBadgeRule[]
   enabled: boolean
   author?: string
   signature?: { alg: string; keyId?: string; value: string }
@@ -37,6 +54,26 @@ export const BUILT_IN_SHARED_LENSES: readonly SharedLens[] = [
       '[class*="cancel" i], [data-testid*="cancel" i] { background: rgba(191, 219, 254, 0.5) !important; border-radius: 3px !important; }',
       '[class*="promo" i], [class*="upsell" i], [data-testid*="promo" i] { opacity: 0.4 !important; }',
     ].join('\n'),
+    badges: [
+      {
+        id: 'trip-price-badge',
+        selector: '[data-testid*="price" i], [class*="price" i]',
+        extract: 'price',
+        prefix: 'Price:',
+        label: 'Detected Price',
+        bg: '#fef08a',
+        color: '#713f12',
+      },
+      {
+        id: 'trip-rating-badge',
+        selector: '[data-testid*="rating" i], [aria-label*="rating" i], [class*="rating" i]',
+        extract: 'rating',
+        prefix: '★',
+        label: 'Detected Rating',
+        bg: '#bbf7d0',
+        color: '#14532d',
+      },
+    ],
   },
   {
     id: 'senior-simplified',
@@ -183,6 +220,87 @@ export function compileSharedLensesCss(lenses: readonly SharedLens[]): string {
   return blocks.join('\n')
 }
 
+/** Inspects a SharedLens and returns human-readable capability & risk trust badges. */
+export function inspectSharedLensCapabilities(lens: SharedLens): {
+  policy: 'readonly' | 'autonomous'
+  signed: boolean
+  badges: LensCapabilityBadge[]
+} {
+  const badges: LensCapabilityBadge[] = []
+
+  if (lens.css && lens.css.trim().length > 0) {
+    badges.push({ id: 'css', label: 'CSS Styling', risk: 'low' })
+  }
+  if (lens.hides && lens.hides.length > 0) {
+    badges.push({ id: 'hides', label: 'Hides Elements', risk: 'medium' })
+  }
+  if (lens.blurs && lens.blurs.length > 0) {
+    badges.push({ id: 'blurs', label: 'Privacy Blur', risk: 'low' })
+  }
+  if (lens.actionGuards && lens.actionGuards.length > 0) {
+    badges.push({ id: 'action-guards', label: 'Action Guard', risk: 'low' })
+  }
+  if (lens.badges && lens.badges.length > 0) {
+    badges.push({ id: 'data-badges', label: 'Data Badges', risk: 'low' })
+  }
+  if (lens.policy === 'autonomous') {
+    badges.push({ id: 'autonomous', label: 'Autonomous Mode', risk: 'high' })
+  }
+
+  const signed = Boolean(
+    lens.signature
+    && typeof lens.signature.alg === 'string'
+    && lens.signature.alg.trim().length > 0
+    && typeof lens.signature.value === 'string'
+    && lens.signature.value.trim().length > 0,
+  )
+
+  return {
+    policy: lens.policy,
+    signed,
+    badges,
+  }
+}
+
+function canonicalizeValue(val: unknown): string {
+  if (val === null || typeof val !== 'object') {
+    return JSON.stringify(val)
+  }
+  if (Array.isArray(val)) {
+    const parts: string[] = []
+    for (let i = 0; i < val.length; i++) {
+      const item = val[i]
+      parts.push(item === undefined ? 'null' : canonicalizeValue(item))
+    }
+    return `[${parts.join(',')}]`
+  }
+  const obj = val as Record<string, unknown>
+  const keys = Object.keys(obj).sort()
+  const pairs: string[] = []
+  for (const key of keys) {
+    const v = obj[key]
+    if (v === undefined) continue
+    pairs.push(`${JSON.stringify(key)}:${canonicalizeValue(v)}`)
+  }
+  return `{${pairs.join(',')}}`
+}
+
+/**
+ * Deterministic sorted-key JSON serialization of a SharedLens, excluding `signature`.
+ * Matches `sliverback/src/web_lens.mjs` `canonicalizeLensPayload` byte-for-byte.
+ */
+export function canonicalizeSharedLens(lens: SharedLens): string {
+  if (!lens || typeof lens !== 'object' || Array.isArray(lens)) {
+    throw new TypeError('Web lens must be a plain object')
+  }
+  const withoutSig: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(lens as unknown as Record<string, unknown>)) {
+    if (k === 'signature' || v === undefined) continue
+    withoutSig[k] = v
+  }
+  return canonicalizeValue(withoutSig)
+}
+
 const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 const B64URL_LOOKUP = new Int16Array(128).fill(-1)
 for (let i = 0; i < B64URL_ALPHABET.length; i++) {
@@ -236,6 +354,100 @@ function base64UrlToBytes(input: string): Uint8Array | null {
   return out
 }
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy.buffer
+}
+
+function parseSpkiPublicKeyPem(pem: string): Uint8Array | null {
+  if (typeof pem !== 'string') return null
+  const match = /-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----/.exec(pem)
+  if (!match) return null
+  const b64 = match[1].replace(/\s+/g, '')
+  if (!b64) return null
+  return base64UrlToBytes(b64)
+}
+
+interface WebCryptoSubtleLike {
+  importKey(
+    format: 'spki',
+    keyData: ArrayBuffer,
+    algorithm: { name: string },
+    extractable: boolean,
+    keyUsages: readonly string[],
+  ): Promise<unknown>
+  verify(
+    algorithm: { name: string },
+    key: unknown,
+    signature: ArrayBuffer,
+    data: ArrayBuffer,
+  ): Promise<boolean>
+}
+
+/**
+ * Verifies an Ed25519 signature on a SharedLens against an SPKI PEM public key
+ * using standard Web Crypto (`globalThis.crypto.subtle`), working in both Node 22 and browsers.
+ */
+export async function verifySharedLensSignature(
+  lens: SharedLens,
+  publicKeyPem: string,
+): Promise<{ ok: boolean; verified: boolean; reason?: string }> {
+  if (!lens || typeof lens !== 'object' || Array.isArray(lens)) {
+    return { ok: false, verified: false, reason: 'invalid_lens' }
+  }
+  const sig = lens.signature
+  if (!sig || typeof sig !== 'object') {
+    return { ok: false, verified: false, reason: 'missing_signature' }
+  }
+  if (typeof sig.alg !== 'string' || sig.alg.trim().toLowerCase() !== 'ed25519') {
+    return { ok: false, verified: false, reason: 'unsupported_algorithm' }
+  }
+  if (typeof sig.value !== 'string' || !sig.value.trim()) {
+    return { ok: false, verified: false, reason: 'malformed_signature' }
+  }
+
+  const sigBytes = base64UrlToBytes(sig.value.trim())
+  if (!sigBytes || sigBytes.byteLength !== 64) {
+    return { ok: false, verified: false, reason: 'malformed_signature' }
+  }
+
+  const der = parseSpkiPublicKeyPem(publicKeyPem)
+  if (!der || der.byteLength === 0) {
+    return { ok: false, verified: false, reason: 'invalid_public_key' }
+  }
+
+  const subtle = (globalThis as unknown as { crypto?: { subtle?: WebCryptoSubtleLike } }).crypto?.subtle
+  if (!subtle || typeof subtle.importKey !== 'function' || typeof subtle.verify !== 'function') {
+    return { ok: false, verified: false, reason: 'webcrypto_unavailable' }
+  }
+
+  try {
+    const cryptoKey = await subtle.importKey(
+      'spki',
+      toArrayBuffer(der),
+      { name: 'Ed25519' },
+      false,
+      ['verify'],
+    )
+    const canonical = canonicalizeSharedLens(lens)
+    const payloadBytes = new TextEncoder().encode(canonical)
+    const verified = await subtle.verify(
+      { name: 'Ed25519' },
+      cryptoKey,
+      toArrayBuffer(sigBytes),
+      toArrayBuffer(payloadBytes),
+    )
+    if (!verified) {
+      return { ok: false, verified: false, reason: 'invalid_signature' }
+    }
+    return { ok: true, verified: true }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return { ok: false, verified: false, reason: `verification_error: ${message}` }
+  }
+}
+
 const LENS_URI_PREFIX = 'vitamin-lens://v1/'
 
 /** Encodes a SharedLens into a browser-safe vitamin-lens://v1/<base64url> share token. */
@@ -261,6 +473,20 @@ function isActionGuardArray(val: unknown): val is LensActionGuard[] {
     && typeof (item as LensActionGuard).message === 'string'
     && ((item as LensActionGuard).label === undefined || typeof (item as LensActionGuard).label === 'string')
   ))
+}
+
+function isBadgeRuleArray(val: unknown): val is LensBadgeRule[] {
+  return Array.isArray(val) && val.every(item => {
+    if (typeof item !== 'object' || item === null) return false
+    const rule = item as LensBadgeRule
+    if (typeof rule.id !== 'string' || typeof rule.selector !== 'string') return false
+    if (rule.extract !== undefined && rule.extract !== 'price' && rule.extract !== 'rating' && rule.extract !== 'text') return false
+    if (rule.prefix !== undefined && typeof rule.prefix !== 'string') return false
+    if (rule.label !== undefined && typeof rule.label !== 'string') return false
+    if (rule.bg !== undefined && typeof rule.bg !== 'string') return false
+    if (rule.color !== undefined && typeof rule.color !== 'string') return false
+    return true
+  })
 }
 
 /** Decodes a vitamin-lens://v1/<base64url> or raw base64url token back into a validated SharedLens. */
@@ -299,6 +525,7 @@ export function decodeSharedLens(token: string): SharedLens | null {
   if (obj.hides !== undefined && !isStringArray(obj.hides)) return null
   if (obj.blurs !== undefined && !isStringArray(obj.blurs)) return null
   if (obj.actionGuards !== undefined && !isActionGuardArray(obj.actionGuards)) return null
+  if (obj.badges !== undefined && !isBadgeRuleArray(obj.badges)) return null
   if (obj.author !== undefined && typeof obj.author !== 'string') return null
 
   let signature: SharedLens['signature']
@@ -326,6 +553,7 @@ export function decodeSharedLens(token: string): SharedLens | null {
   if (obj.hides !== undefined) lens.hides = [...obj.hides]
   if (obj.blurs !== undefined) lens.blurs = [...obj.blurs]
   if (obj.actionGuards !== undefined) lens.actionGuards = obj.actionGuards.map(g => ({ ...g }))
+  if (obj.badges !== undefined) lens.badges = obj.badges.map(b => ({ ...b }))
   if (obj.author !== undefined) lens.author = obj.author
   if (signature !== undefined) lens.signature = signature
 

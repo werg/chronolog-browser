@@ -82,6 +82,10 @@ export interface RoomHandlers {
   /** Where the element is that would go, while this person points at one. */
   onPicking(box: { x: number; y: number; width: number; height: number } | null): void
   onLook?(look: { leftovers: Array<{ selector: string; text: string }>; scrollLocked: boolean; contentHidden: boolean }): void
+  /** A shared lens actionGuard paused a destructive click/submit and needs confirmation UI. */
+  onGuardConfirm?(req: { id: string; guard: { id: string; selector: string; message: string }; label: string }): void
+  /** Zero-CLI extension-hosted tab input to forward back via window.postMessage. */
+  onExtensionHostInput?(sessionId: string, input: Record<string, unknown>): void
 }
 export interface PersonalSite { site: string; /** The others' copies may read there by themselves. */ open: boolean }
 interface Page { sandbox: Sandbox; head: PageHead; html: string; seq: number }
@@ -170,6 +174,8 @@ export class Room {
   private readonly downloads = new Downloads()
   private readonly mesh: BlobMesh
   private ownViewport: { w: number; h: number } | null = null
+  private pendingHighlight: { url: string; anchor: Anchor } | null = null
+  private directExtSessionId: string | null = null
   private stopAccepting: (() => void) | null = null
   private readonly off: () => void
   private closed = false
@@ -532,7 +538,7 @@ export class Room {
   removeLens(id: string): Promise<boolean> { return this.write('lens', { action: 'remove', id }) }
 
   /** Clips a card from any shared tab onto the multi-tab Synthesis Board. */
-  addBoardCard(meta: { url: string; title: string; text: string; image?: string; anchor?: Anchor | null; notes?: string }): Promise<boolean> {
+  addBoardCard(meta: { url: string; title: string; text: string; image?: string; structuredHtml?: string; attributes?: Record<string, string>; anchor?: Anchor | null; notes?: string }): Promise<boolean> {
     const activeTab = this.nav.tabs.find(t => t.active)
     const extracted = extractCardFromMetadata({
       url: meta.url,
@@ -540,6 +546,8 @@ export class Room {
       title: meta.title,
       text: meta.text,
       image: meta.image,
+      structuredHtml: meta.structuredHtml,
+      attributes: meta.attributes,
       anchor: meta.anchor ?? null,
       addedBy: this.session.publicKeyHex,
       now: Date.now(),
@@ -549,14 +557,56 @@ export class Room {
   voteBoardCard(id: string, delta: 1 | -1 = 1): Promise<boolean> { return this.write('board-vote', { id, delta }) }
   noteBoardCard(id: string, notes: string): Promise<boolean> { return this.write('board-note', { id, notes }) }
   removeBoardCard(id: string): Promise<boolean> { return this.write('board-remove', { id }) }
-  /** Jumps back to the source tab/URL of a Synthesis Board card and highlights its anchored element. */
+  /** Replies to a sandbox actionGuard confirmation prompt. */
+  replyGuard(id: string, allowed: boolean): void { this.shown?.sandbox.replyGuard(id, allowed) }
+  /** Applies a temporary local-only lens preview on this user's sandbox without broadcasting to the room. */
+  previewLensLocal(lens: SharedLens): void {
+    const merged = [...(this.summary?.lenses ?? []).filter(l => l.id !== lens.id), { ...lens, enabled: true }]
+    this.shown?.sandbox.setLenses(merged)
+  }
+  /** Jumps back to the source tab/URL of a Synthesis Board card and highlights its anchored element once loaded. */
   jumpToBoardCard(card: BoardCard): void {
+    if (card.anchor) this.pendingHighlight = { url: card.url, anchor: card.anchor }
     const existingTab = card.tabId ? this.nav.tabs.find(t => t.id === card.tabId) : this.nav.tabs.find(t => t.url === card.url)
     if (existingTab && !existingTab.active) this.switchTab(existingTab.id)
     else if (this.address !== card.url) this.open(card.url)
-    if (card.anchor) {
-      setTimeout(() => this.page?.sandbox.highlight(card.anchor ?? null, '#0f5c6e'), 350)
+    else if (card.anchor) {
+      this.pendingHighlight = null
+      this.page?.sandbox.highlight(card.anchor, '#0f5c6e')
     }
+  }
+  /** Zero-CLI Extension Room-Tab Hosting: receives a live DOM snapshot directly from extension/content.js. */
+  acceptExtensionSnapshot(sessionId: string, snapshot: {
+    url: string; title?: string; html: string; viewport?: { w: number; h: number }; canvasFrames?: CanvasFrame[]; incremental?: boolean; patches?: Array<{ selector: string; text?: string; attrs?: Record<string, string | null> }>
+  }): void {
+    if (!snapshot?.url || !snapshot?.html) return
+    this.directExtSessionId = sessionId
+    this.mirror = true
+    if (snapshot.viewport?.w && snapshot.viewport?.h) this.hostViewport = { w: snapshot.viewport.w, h: snapshot.viewport.h }
+    const head: PageHead = {
+      id: this.page?.sandbox.mirror ? this.page.head.id : newId(),
+      url: snapshot.url,
+      status: 200,
+      needs: [],
+      cookies: [],
+      by: this.session.publicKeyHex,
+      seed: 1,
+      now: Date.now(),
+    }
+    const sameUrl = Boolean(this.page?.sandbox.mirror && this.page.head.url === snapshot.url)
+    if (sameUrl && this.page) {
+      this.page.head = head
+      this.page.html = snapshot.html
+      this.on.onMoved({ url: snapshot.url, title: snapshot.title || snapshot.url })
+      void this.page.sandbox.patchMirror(head, snapshot.html, snapshot.canvasFrames, snapshot.incremental ? { patches: snapshot.patches } : undefined)
+    } else {
+      this.show(head, snapshot.html, false, true)
+      if (snapshot.canvasFrames?.length) void this.page?.sandbox.patchMirror(head, snapshot.html, snapshot.canvasFrames)
+    }
+  }
+  stopExtensionHost(sessionId: string): void {
+    if (this.directExtSessionId !== sessionId) return
+    this.directExtSessionId = null
   }
 
   /** Pins the current page to the shared shortlist. */
@@ -1208,16 +1258,30 @@ export class Room {
           })
         }
       },
+      onGuardConfirm: req => {
+        if (sandbox === this.shown?.sandbox) this.on.onGuardConfirm?.(req)
+      },
       onSelected: sel => { if (sandbox === this.page?.sandbox && !this.solo) this.on.onSelected?.(sel) },
       onFilePicking: on => {
         if (this.isHost && sandbox === this.page?.sandbox) this.tellHere({ pf: on })
       },
       onMirrorInput: input => {
-        if (mirror && !alone() && this.mayAct()) this.send({ t: 'mirror-input', input })
+        if (!mirror || alone()) return
+        if (this.directExtSessionId) {
+          const type = String(input.kind ?? input.type ?? 'click')
+          this.on.onExtensionHostInput?.(this.directExtSessionId, { ...input, type })
+          return
+        }
+        if (this.mayAct()) this.send({ t: 'mirror-input', input })
       },
     }, false, mirror)
     this.allow(sandbox)
     if (this.summary?.lenses?.length) sandbox.setLenses(this.summary.lenses)
+    if (this.pendingHighlight && (head.url === this.pendingHighlight.url || head.url.startsWith(this.pendingHighlight.url.split('#')[0]!))) {
+      const targetAnchor = this.pendingHighlight.anchor
+      this.pendingHighlight = null
+      sandbox.highlight(targetAnchor, '#0f5c6e')
+    }
     if (this.muted) sandbox.setMuted(true)
     if (this.spotlight) sandbox.setSpotlight(true)
     const page: Page = { sandbox, head, html, seq: 0 }

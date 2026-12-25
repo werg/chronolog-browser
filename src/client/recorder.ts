@@ -39,7 +39,7 @@ export const hashesOf = (head: Head): string[] => [
   ...((head.document as DocumentHead | undefined)?.needs ?? []).flatMap(n => (n.hash ? [n.hash] : [])),
 ]
 
-interface Asked { key: string; loose: string; n: number; writes: boolean }
+interface Asked { key: string; loose: string; n: number; writes: boolean; method: string; url: string; op: string | null }
 
 export class Recorder {
   private page: PageHead | null = null
@@ -153,7 +153,13 @@ export class Recorder {
     this.turns.set(turn, n + 1)
     const known = `${n} ${q.key}`
     if (this.answered.has(known)) return
-    this.asked.set(head.id as number, { ...q, n })
+    this.asked.set(head.id as number, {
+      ...q,
+      n,
+      method: String(head.method ?? 'GET').toUpperCase(),
+      url: String(head.url ?? ''),
+      op: typeof head.op === 'string' && head.op ? head.op : null,
+    })
   }
 
   /** An answer, or something the site sent by itself. `after`: the last action that had happened here. */
@@ -166,7 +172,7 @@ export class Recorder {
     }
     const q = this.asked.get(head.id as number)
     if (!q) return
-    const { key, loose, n } = q
+    const { key, loose, n, method, url, writes, op } = q
     if (head.t === 'part') {
       if (head.end) this.asked.delete(head.id as number)
       return this.add({ t: 'part', key, n, end: head.end, ...when }, body)
@@ -179,7 +185,8 @@ export class Recorder {
     if (reply.document) reply.document = this.without(reply.document as DocumentHead)
     // What a site answers to a password may be as good as the password.
     const hidden = q.writes && this.secret
-    this.add({ t: 'answer', key, loose, n, reply: hidden ? { ...reply, gz: false } : reply, ...when }, hidden ? NONE : body)
+    const req = url ? { method, url, writes, op: op ?? after } : undefined
+    this.add({ t: 'answer', key, loose, n, ...(req ? { req } : {}), reply: hidden ? { ...reply, gz: false } : reply, ...when }, hidden ? NONE : body)
   }
 
   private save(): void {

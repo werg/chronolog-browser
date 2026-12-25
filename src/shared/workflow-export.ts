@@ -13,12 +13,14 @@ export interface RecordedRequest {
 
 export interface WorkflowStep {
   index: number
-  kind: 'click' | 'fill' | 'select' | 'check' | 'key' | 'scroll' | 'navigate'
+  kind: 'click' | 'fill' | 'select' | 'check' | 'key' | 'scroll' | 'navigate' | 'wait_for'
   selector: string
   anchor?: Anchor
   value?: string
   paramName?: string
   url?: string
+  chapter?: number
+  pageTitle?: string
   mutative: boolean
   requiresConfirmation: boolean
   causalRequests: Array<{ method: string; url: string; writes: boolean }>
@@ -39,6 +41,20 @@ export interface ExportWorkflowInput {
   startUrl: string
   ops: readonly PageOp[]
   requests?: readonly RecordedRequest[]
+  id?: string
+  createdAt?: string
+}
+
+export interface WorkflowChapter {
+  title?: string
+  url: string
+  ops: readonly PageOp[]
+  requests?: readonly RecordedRequest[]
+}
+
+export interface ExportMultiPageWorkflowInput {
+  title: string
+  chapters: readonly WorkflowChapter[]
   id?: string
   createdAt?: string
 }
@@ -100,6 +116,8 @@ const DESTRUCTIVE_TOKENS = new Set([
 
 const DESTRUCTIVE_PHRASES_RE = /\b(?:check\s+out|place\s+order|cancel\s+account|delete\s+account|send\s+payment)\b/i
 
+const READONLY_SEARCH_TOKENS = new Set(['search', 'find', 'filter', 'lookup', 'query'])
+
 function isDestructiveAnchor(anchor?: Anchor | null): boolean {
   if (!anchor) return false
   const text = [anchor.label, anchor.text, anchor.name, anchor.testId, anchor.id]
@@ -110,7 +128,8 @@ function isDestructiveAnchor(anchor?: Anchor | null): boolean {
 
   const splitCamel = text.replace(/([a-z])([A-Z])/g, '$1 $2')
   const tokens = splitCamel.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
-  return tokens.some(token => DESTRUCTIVE_TOKENS.has(token))
+  const hasSearchToken = tokens.some(t => READONLY_SEARCH_TOKENS.has(t))
+  return tokens.some(token => DESTRUCTIVE_TOKENS.has(token) && !(token === 'submit' && hasSearchToken))
 }
 
 function slugify(value: string, fallback: string): string {
@@ -153,13 +172,25 @@ function applyTextOps(group: readonly PageOp[]): string {
   return value
 }
 
+function indexRequestsByOp(requests: readonly RecordedRequest[]): Map<string, RecordedRequest[]> {
+  const byOp = new Map<string, RecordedRequest[]>()
+  for (const req of requests) {
+    if (!req.op) continue
+    const list = byOp.get(req.op)
+    if (list) list.push(req)
+    else byOp.set(req.op, [req])
+  }
+  return byOp
+}
+
 function collectCausalRequests(
   ops: readonly PageOp[],
   byOp: Map<string, RecordedRequest[]>,
+  fallbackByOp?: Map<string, RecordedRequest[]>,
 ): Array<{ method: string; url: string; writes: boolean }> {
   const causal: Array<{ method: string; url: string; writes: boolean }> = []
   for (const op of ops) {
-    const matched = byOp.get(op.opId)
+    const matched = byOp.get(op.opId) ?? fallbackByOp?.get(op.opId)
     if (!matched) continue
     for (const req of matched) {
       const method = req.method.toUpperCase()
@@ -170,47 +201,73 @@ function collectCausalRequests(
   return causal
 }
 
-/** Converts a recorded Chronolog PageOp log and causal network requests into a vitamin.workflow.v1 definition. */
-export function exportWorkflowFromLog({
-  title,
-  startUrl,
-  ops,
-  requests = [],
-  id,
-  createdAt,
-}: ExportWorkflowInput): WebWorkflowV1 {
-  const byOp = new Map<string, RecordedRequest[]>()
-  for (const req of requests) {
-    if (!req.op) continue
-    const list = byOp.get(req.op)
-    if (list) list.push(req)
-    else byOp.set(req.op, [req])
+interface CompileState {
+  params: WebWorkflowV1['params']
+  paramByName: Map<string, { name: string; example: string; description: string }>
+  steps: WorkflowStep[]
+  fallbackInputCount: number
+}
+
+function createCompileState(): CompileState {
+  return {
+    params: [],
+    paramByName: new Map(),
+    steps: [],
+    fallbackInputCount: 0,
+  }
+}
+
+function allocateParam(
+  state: CompileState,
+  anchor: Anchor | null | undefined,
+  rawValue: string,
+  selector: string,
+  deduplicateSameExample: boolean,
+): string {
+  const candidateSource = anchor?.name || anchor?.label || anchor?.testId || anchor?.id || ''
+  let base: string
+  if (candidateSource.trim()) {
+    base = slugify(candidateSource, 'input')
+  } else {
+    state.fallbackInputCount++
+    base = `input_${state.fallbackInputCount}`
   }
 
-  const params: WebWorkflowV1['params'] = []
-  const usedParamNames = new Set<string>()
-  let fallbackInputCount = 0
-
-  const allocateParamName = (anchor?: Anchor | null): string => {
-    const candidateSource = anchor?.name || anchor?.label || anchor?.testId || anchor?.id || ''
-    let base: string
-    if (candidateSource.trim()) {
-      base = slugify(candidateSource, 'input')
-    } else {
-      fallbackInputCount++
-      base = `input_${fallbackInputCount}`
+  if (deduplicateSameExample) {
+    const existing = state.paramByName.get(base)
+    if (existing && existing.example === rawValue) {
+      return existing.name
     }
-
-    let name = base
-    let suffix = 2
-    while (usedParamNames.has(name)) {
-      name = `${base}_${suffix++}`
-    }
-    usedParamNames.add(name)
-    return name
   }
 
-  const steps: WorkflowStep[] = []
+  let name = base
+  let suffix = 2
+  while (state.paramByName.has(name)) {
+    if (deduplicateSameExample && state.paramByName.get(name)?.example === rawValue) {
+      return name
+    }
+    name = `${base}_${suffix++}`
+  }
+
+  const description = anchor?.label || anchor?.name || selector || 'Text input'
+  const entry = { name, example: rawValue, description }
+  state.paramByName.set(name, entry)
+  state.params.push(entry)
+  return name
+}
+
+function compileChapterOps(
+  ops: readonly PageOp[],
+  byOp: Map<string, RecordedRequest[]>,
+  state: CompileState,
+  options: {
+    chapter?: number
+    pageTitle?: string
+    deduplicateParams: boolean
+    fallbackByOp?: Map<string, RecordedRequest[]>
+  },
+): void {
+  const { chapter, pageTitle, deduplicateParams, fallbackByOp } = options
   let i = 0
 
   while (i < ops.length) {
@@ -227,21 +284,19 @@ export function exportWorkflowFromLog({
 
       const rawValue = applyTextOps(group)
       const selector = anchorToSelector(op.at)
-      const causalRequests = collectCausalRequests(group, byOp)
+      const causalRequests = collectCausalRequests(group, byOp, fallbackByOp)
       const mutative = causalRequests.some(r => r.writes)
 
       let paramName: string | undefined
       let value: string | undefined = rawValue
 
       if (rawValue.trim().length > 0) {
-        paramName = allocateParamName(op.at)
-        const description = op.at?.label || op.at?.name || selector || 'Text input'
-        params.push({ name: paramName, example: rawValue, description })
+        paramName = allocateParam(state, op.at, rawValue, selector, deduplicateParams)
         value = `{{${paramName}}}`
       }
 
       const step: WorkflowStep = {
-        index: steps.length + 1,
+        index: state.steps.length + 1,
         kind: 'fill',
         selector,
         value,
@@ -251,7 +306,9 @@ export function exportWorkflowFromLog({
       }
       if (op.at) step.anchor = op.at
       if (paramName) step.paramName = paramName
-      steps.push(step)
+      if (chapter !== undefined) step.chapter = chapter
+      if (pageTitle) step.pageTitle = pageTitle
+      state.steps.push(step)
 
       i = j
       continue
@@ -296,13 +353,13 @@ export function exportWorkflowFromLog({
 
     if (kind !== null) {
       const selector = anchorToSelector(op.at)
-      const causalRequests = collectCausalRequests([op], byOp)
+      const causalRequests = collectCausalRequests([op], byOp, fallbackByOp)
       const hasWrite = causalRequests.some(r => r.writes)
       const destructive = (kind === 'click' || (kind === 'key' && op.key === 'Enter')) && isDestructiveAnchor(op.at)
       const mutative = hasWrite || destructive
 
       const step: WorkflowStep = {
-        index: steps.length + 1,
+        index: state.steps.length + 1,
         kind,
         selector,
         mutative,
@@ -312,10 +369,110 @@ export function exportWorkflowFromLog({
       if (op.at) step.anchor = op.at
       if (value !== undefined) step.value = value
       if (url !== undefined) step.url = url
-      steps.push(step)
+      if (chapter !== undefined) step.chapter = chapter
+      if (pageTitle) step.pageTitle = pageTitle
+      state.steps.push(step)
     }
 
     i++
+  }
+}
+
+/** Converts a recorded Chronolog PageOp log and causal network requests into a vitamin.workflow.v1 definition. */
+export function exportWorkflowFromLog({
+  title,
+  startUrl,
+  ops,
+  requests = [],
+  id,
+  createdAt,
+}: ExportWorkflowInput): WebWorkflowV1 {
+  const byOp = indexRequestsByOp(requests)
+  const state = createCompileState()
+
+  compileChapterOps(ops, byOp, state, {
+    deduplicateParams: false,
+  })
+
+  return {
+    schema: 'vitamin.workflow.v1',
+    id: id ?? stableWorkflowId(title, startUrl),
+    title,
+    startUrl,
+    createdAt: createdAt ?? new Date().toISOString(),
+    params: state.params,
+    steps: state.steps,
+  }
+}
+
+function firstChapterSelector(ops: readonly PageOp[]): string {
+  for (const op of ops) {
+    const sel = anchorToSelector(op.at)
+    if (sel) return sel
+  }
+  return 'body'
+}
+
+/**
+ * Compiles a multi-page journey across chapters into a single unified vitamin.workflow.v1,
+ * inserting navigate + wait_for transition steps between pages, numbering steps sequentially,
+ * merging deduplicated params, and propagating causal request mutation flags across every chapter.
+ */
+export function exportMultiPageWorkflow({
+  title,
+  chapters,
+  id,
+  createdAt,
+}: ExportMultiPageWorkflowInput): WebWorkflowV1 {
+  const startUrl = chapters[0]?.url ?? ''
+  const state = createCompileState()
+
+  const allRequests: RecordedRequest[] = []
+  for (const ch of chapters) {
+    if (ch.requests?.length) allRequests.push(...ch.requests)
+  }
+  const globalByOp = indexRequestsByOp(allRequests)
+
+  for (let idx = 0; idx < chapters.length; idx++) {
+    const chapter = chapters[idx]
+    const chapterNumber = idx + 1
+    const pageTitle = chapter.title?.trim() || undefined
+
+    if (idx > 0) {
+      const navStep: WorkflowStep = {
+        index: state.steps.length + 1,
+        kind: 'navigate',
+        selector: '',
+        url: chapter.url,
+        chapter: chapterNumber,
+        mutative: false,
+        requiresConfirmation: false,
+        causalRequests: [],
+      }
+      if (pageTitle) navStep.pageTitle = pageTitle
+      state.steps.push(navStep)
+
+      const waitStep: WorkflowStep = {
+        index: state.steps.length + 1,
+        kind: 'wait_for',
+        selector: firstChapterSelector(chapter.ops),
+        url: chapter.url,
+        chapter: chapterNumber,
+        mutative: false,
+        requiresConfirmation: false,
+        causalRequests: [],
+      }
+      if (pageTitle) waitStep.pageTitle = pageTitle
+      state.steps.push(waitStep)
+    }
+
+    const chapterByOp = indexRequestsByOp(chapter.requests ?? [])
+    compileChapterOps(chapter.ops, chapterByOp, state, {
+      chapter: chapterNumber,
+      pageTitle,
+      deduplicateParams: true,
+      fallbackByOp: globalByOp,
+    })
   }
 
   return {
@@ -324,8 +481,8 @@ export function exportWorkflowFromLog({
     title,
     startUrl,
     createdAt: createdAt ?? new Date().toISOString(),
-    params,
-    steps,
+    params: state.params,
+    steps: state.steps,
   }
 }
 
@@ -366,7 +523,14 @@ export function workflowToSkillMarkdown(workflow: WebWorkflowV1): string {
   if (workflow.steps.length === 0) {
     lines.push('_No interactive steps recorded._', '')
   } else {
+    let lastChapter: number | undefined
     for (const step of workflow.steps) {
+      if (step.chapter !== undefined && step.chapter !== lastChapter) {
+        lastChapter = step.chapter
+        const label = step.pageTitle ? `Chapter ${step.chapter}: ${step.pageTitle}` : `Chapter ${step.chapter}`
+        lines.push(`### ${label}`, '')
+      }
+
       const target = step.selector ? `\`${step.selector}\`` : '(page)'
       let summary = ''
       switch (step.kind) {
@@ -390,6 +554,9 @@ export function workflowToSkillMarkdown(workflow: WebWorkflowV1): string {
           break
         case 'navigate':
           summary = `Navigate ${step.url ?? step.value ?? 'back'}`
+          break
+        case 'wait_for':
+          summary = `Wait for ${target}${step.url ? ` on ${step.url}` : ''}`
           break
       }
 

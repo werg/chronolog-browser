@@ -6,7 +6,8 @@
 // Compiled to one self-contained script and written into the frame.
 import type { Anchor, Cover, DocumentHead, PageOp, Pointer, Px, Sum, View } from '../types.js'
 import { aboutCookies, refuses } from '../shared/consent.js'
-import { compileSharedLensesCss, type LensActionGuard, type SharedLens } from '../shared/lenses.js'
+import { parsePrice, parseRating } from '../shared/board.js'
+import { compileSharedLensesCss, type LensActionGuard, type LensBadgeRule, type SharedLens } from '../shared/lenses.js'
 import { applyCanvasFrames, morphElement, type CanvasFrame, type MorphElement, type MorphRoot } from '../shared/morph.js'
 import { digest } from '../shared/requests.js'
 import { rewriteHtml } from '../rewriter/html-rewriter.js'
@@ -377,43 +378,98 @@ type Bag = Record<PropertyKey, any>
     // ---- Shared Multiplayer Web Lenses ----
     let activeLenses: SharedLens[] = []
     let activeGuards: LensActionGuard[] = []
+    let activeBadges: LensBadgeRule[] = []
+    let guardSeq = 1
+    const pendingGuards = new Map<string, { target: Element; eventType: string }>()
+    let bypassGuardTarget: Element | null = null
+    const applyLensBadges = (): void => {
+      for (const old of document.querySelectorAll('[data-cb-lens-badge="1"]')) old.remove()
+      if (!activeBadges.length) return
+      for (const rule of activeBadges) {
+        let matched: NodeListOf<Element>
+        try { matched = document.querySelectorAll(rule.selector) } catch { continue }
+        let count = 0
+        for (const el of matched) {
+          if (count >= 40 || contentRoot(el)) break
+          const raw = ((el as HTMLElement).innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+          let badgeText = rule.label || ''
+          if (!badgeText && rule.extract === 'price') {
+            const p = parsePrice(raw)
+            if (p !== undefined) badgeText = `${rule.prefix ?? ''}$${p}`
+          } else if (!badgeText && rule.extract === 'rating') {
+            const r = parseRating(raw)
+            if (r !== undefined) badgeText = `${rule.prefix ?? '★ '}${r}`
+          } else if (!badgeText && rule.extract === 'text' && raw) {
+            badgeText = `${rule.prefix ?? ''}${raw.slice(0, 28)}`
+          }
+          if (!badgeText) continue
+          const tag = document.createElement('span')
+          tag.setAttribute('data-cb-lens-badge', '1')
+          tag.textContent = badgeText
+          tag.style.cssText = `display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;font:600 11px/1.4 system-ui,sans-serif;vertical-align:middle;background:${rule.bg || '#0f5c6e'};color:${rule.color || '#fff'}`
+          el.appendChild(tag)
+          count++
+        }
+      }
+    }
     const applyLenses = (): void => {
       const enabled = activeLenses.filter(l => l.enabled)
       activeGuards = enabled.flatMap(l => l.actionGuards ?? [])
+      activeBadges = enabled.flatMap(l => l.badges ?? [])
       const css = compileSharedLensesCss(enabled)
       let style = document.getElementById('cb-lenses')
       if (!css) {
         style?.remove()
-        return
+      } else {
+        if (!style) {
+          style = document.createElement('style')
+          style.id = 'cb-lenses'
+          ;(document.head || document.documentElement)?.append(style)
+        }
+        if (style.textContent !== css) style.textContent = css
       }
-      if (!style) {
-        style = document.createElement('style')
-        style.id = 'cb-lenses'
-        ;(document.head || document.documentElement)?.append(style)
-      }
-      if (style.textContent !== css) style.textContent = css
+      applyLensBadges()
     }
     const setLenses = (lenses: SharedLens[]): void => {
       activeLenses = Array.isArray(lenses) ? lenses : []
       applyLenses()
     }
+    /** Sandbox iframes omit `allow-modals` (so `window.confirm` is silently suppressed); delegate to host dialog. */
     const checkActionGuard = (event: Event): boolean => {
       if (!activeGuards.length || !event.isTrusted) return false
       const target = targetOf(event)
       if (!target) return false
+      if (bypassGuardTarget && (target === bypassGuardTarget || bypassGuardTarget.contains(target))) {
+        bypassGuardTarget = null
+        return false
+      }
       for (const guard of activeGuards) {
         try {
-          if (target.matches(guard.selector) || target.closest(guard.selector)) {
-            if (!window.confirm(guard.message || 'Confirm this action?')) {
-              event.preventDefault()
-              event.stopImmediatePropagation()
-              return true
-            }
-            return false
+          const hit = target.matches(guard.selector) ? target : target.closest(guard.selector)
+          if (hit) {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            const id = `g_${guardSeq++}`
+            pendingGuards.set(id, { target: hit, eventType: event.type })
+            const elLabel = ((hit as HTMLElement).innerText || hit.getAttribute('aria-label') || hit.tagName).replace(/\s+/g, ' ').trim().slice(0, 60)
+            post({ t: 'guard-confirm', id, guard, label: elLabel })
+            return true
           }
         } catch { /* skip malformed guard selector */ }
       }
       return false
+    }
+    const resolveGuardReply = (id: string, allowed: boolean): void => {
+      const pendingGuard = pendingGuards.get(id)
+      pendingGuards.delete(id)
+      if (!pendingGuard || !allowed || !pendingGuard.target.isConnected) return
+      bypassGuardTarget = pendingGuard.target
+      realSetTimeout(() => { if (bypassGuardTarget === pendingGuard.target) bypassGuardTarget = null }, 500)
+      if (pendingGuard.eventType === 'submit' && pendingGuard.target instanceof HTMLFormElement) {
+        pendingGuard.target.requestSubmit()
+      } else if (pendingGuard.target instanceof HTMLElement) {
+        pendingGuard.target.click()
+      }
     }
     const applyHides = (): void => {
       if (!extraHides.size) return
@@ -2053,10 +2109,28 @@ type Bag = Record<PropertyKey, any>
           const heading = picked.querySelector('h1,h2,h3,h4,[role="heading"],a[href]')
           const title = ((heading as HTMLElement | null)?.innerText || picked.getAttribute('aria-label') || text.split('\n')[0] || document.title || here.href).replace(/\s+/g, ' ').trim().slice(0, 120)
           const img = picked.querySelector('img') as HTMLImageElement | null
-          const image = img ? (apply(realGet, img, ['data-cb-src']) as string | null) || img.src || '' : ''
+          let image = img ? (apply(realGet, img, ['data-cb-src']) as string | null) || img.src || '' : ''
+          // Best-effort inline small thumbnail via 2D canvas so thumbnails render crisply in the Board without hotlinking.
+          if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            try {
+              const scale = Math.min(1, 220 / Math.max(img.naturalWidth, img.naturalHeight))
+              const c = document.createElement('canvas')
+              c.width = Math.max(1, Math.round(img.naturalWidth * scale))
+              c.height = Math.max(1, Math.round(img.naturalHeight * scale))
+              const ctx = c.getContext('2d')
+              if (ctx) {
+                ctx.drawImage(img, 0, 0, c.width, c.height)
+                const thumb = c.toDataURL('image/webp', 0.72)
+                if (thumb.startsWith('data:image/') && thumb.length <= 48_000) image = thumb
+              }
+            } catch { /* tainted canvas: keep URL */ }
+          }
           const link = picked instanceof HTMLAnchorElement ? picked : picked.querySelector('a[href]')
           const href = link ? absolute(apply(realGet, link, ['href']) || here.href) : here.href
-          post({ t: 'clipped', card: { url: isWeb(href) ? href : here.href, title, text, image: isWeb(image) ? image : '', anchor: anchorOf(picked) } })
+          const metaTags = [...document.querySelectorAll('script[type="application/ld+json"], meta[property^="og:"], meta[property^="product:"]')]
+            .slice(0, 12).map(n => n.outerHTML).join('\n').slice(0, 24_000)
+          const okImage = image.startsWith('data:image/') || isWeb(image) ? image : ''
+          post({ t: 'clipped', card: { url: isWeb(href) ? href : here.href, title, text, image: okImage, structuredHtml: metaTags, anchor: anchorOf(picked) } })
         } else {
           const label = ((picked as HTMLElement).innerText || picked.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80)
           post({ t: 'picked', selector: selectorOf(picked), label, mode: pickMode })
@@ -3129,25 +3203,45 @@ type Bag = Record<PropertyKey, any>
       else if (data.t === 'where') tellView()
       else if (data.t === 'hides') setHides(data.selectors as Array<string | { selector: string; mode?: 'hide' | 'blur' }>)
       else if (data.t === 'lenses') setLenses(data.lenses as SharedLens[])
+      else if (data.t === 'guard-reply') resolveGuardReply(String(data.id ?? ''), Boolean(data.allowed))
       else if (data.t === 'pick') pick(Boolean(data.on), data.mode === 'blur' ? 'blur' : data.mode === 'clip' ? 'clip' : 'hide')
       else if (data.t === 'highlight') flashHighlight((data.at as Anchor) ?? null, String(data.color || '#0f5c6e'))
       else if (data.t === 'mirror-patch' && start.mirror) {
         keep(data.blobs ?? [])
-        const needs = (data.needs ?? []) as Array<{ url: string; hash: string | null }>
-        const nextHtml = String(data.html ?? '').replace(/cbres:(\d+):/g, (_, i) => local.get(needs[Number(i)]?.hash ?? '') ?? 'data:,')
-        const doc = new DOMParser().parseFromString(nextHtml, 'text/html')
-        if (doc.body && document.body) {
-          const sx = scrollX
-          const sy = scrollY
-          morphElement(document.body as unknown as MorphElement, doc.body as unknown as MorphElement)
-          if (Array.isArray(data.canvasFrames) && data.canvasFrames.length) {
-            applyCanvasFrames(document as unknown as MorphRoot, data.canvasFrames as CanvasFrame[])
+        const patches = Array.isArray(data.patches) ? data.patches as Array<{ selector: string; text?: string; attrs?: Record<string, string | null> }> : null
+        let appliedIncremental = false
+        if (data.incremental && patches?.length) {
+          appliedIncremental = true
+          for (const p of patches) {
+            let target: Element | null = null
+            try { target = document.querySelector(p.selector) } catch { appliedIncremental = false; break }
+            if (!target) { appliedIncremental = false; break }
+            if (p.text !== undefined) target.textContent = p.text
+            if (p.attrs) {
+              for (const [ak, av] of Object.entries(p.attrs)) {
+                if (av === null) target.removeAttribute(ak)
+                else target.setAttribute(ak, av)
+              }
+            }
           }
-          applyHides()
-          applyLenses()
-          window.scrollTo({ left: sx, top: sy, behavior: 'instant' })
-          plotSoon()
         }
+        if (!appliedIncremental) {
+          const needs = (data.needs ?? []) as Array<{ url: string; hash: string | null }>
+          const nextHtml = String(data.html ?? '').replace(/cbres:(\d+):/g, (_, i) => local.get(needs[Number(i)]?.hash ?? '') ?? 'data:,')
+          const doc = new DOMParser().parseFromString(nextHtml, 'text/html')
+          if (doc.body && document.body) {
+            const sx = scrollX
+            const sy = scrollY
+            morphElement(document.body as unknown as MorphElement, doc.body as unknown as MorphElement)
+            window.scrollTo({ left: sx, top: sy, behavior: 'instant' })
+          }
+        }
+        if (Array.isArray(data.canvasFrames) && data.canvasFrames.length) {
+          applyCanvasFrames(document as unknown as MorphRoot, data.canvasFrames as CanvasFrame[])
+        }
+        applyHides()
+        applyLenses()
+        plotSoon()
       }
       else if (data.t === 'spotlight') spotlightMode = Boolean(data.on)
       else if (data.t === 'mute') setMuted(Boolean(data.on))

@@ -2,87 +2,159 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Share this tab</title>
+  <title>Chronolog Browser</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 14px; width: 350px; font: 13px/1.45 system-ui, -apple-system, sans-serif; color: #162022; background: #fbfaf7; }
-    h1 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
-    h2 { margin: 0 0 8px; font-size: 13px; color: #162022; display: flex; align-items: center; justify-content: space-between; }
-    .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 6px; border-radius: 999px; background: #e8f5ee; color: #164e2e; }
+    body { margin: 0; padding: 14px; width: 372px; font: 13px/1.45 system-ui, -apple-system, sans-serif; color: #162022; background: #fbfaf7; }
+    h1 { margin: 0 0 8px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    h2 { margin: 0 0 6px; font-size: 13px; color: #162022; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .sub { margin: 0 0 9px; font-size: 11.5px; color: #546468; }
+    .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px; border-radius: 999px; background: #e8f5ee; color: #164e2e; }
     .badge.live { background: #1e9e5a; color: #fff; }
-    .url { margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; background: #f0ece2; font-size: 12px; word-break: break-all; color: #39484c; max-height: 48px; overflow: hidden; text-overflow: ellipsis; }
-    .card { background: #fff; border: 1px solid #e2dfd7; border-radius: 10px; padding: 10px 11px; margin-bottom: 10px; }
+    .url { margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; background: #f0ece2; font-size: 11.5px; word-break: break-all; color: #39484c; max-height: 44px; overflow: hidden; text-overflow: ellipsis; }
+
+    /* 3-mode segmented selector */
+    .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 10px; padding: 4px; background: #efeae0; border-radius: 10px; }
+    .tab-btn { padding: 6px 5px; border: 0; border-radius: 7px; background: transparent; color: #47575b; font: 600 11.5px/1.2 system-ui, -apple-system, sans-serif; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; }
+    .tab-btn.active { background: #fff; color: #0f4654; box-shadow: 0 1px 3px rgba(0,0,0,.09); }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: #c0b9aa; flex-shrink: 0; }
+    .dot.ready { background: #1e9e5a; }
+
+    .card { background: #fff; border: 1px solid #e2dfd7; border-radius: 10px; padding: 11px 12px; }
     .card.live-card { border-color: #2e9e5b; box-shadow: 0 0 0 1px rgba(46, 158, 91, 0.16); }
-    .status { margin: 0 0 8px; padding: 6px 8px; border-radius: 7px; font-size: 12px; }
+    .status { margin: 0 0 9px; padding: 6px 8px; border-radius: 7px; font-size: 12px; }
     .status.ok { background: #e8f5ee; color: #164e2e; border: 1px solid #b5e1c7; }
     .status.wait { background: #f3efe6; color: #5a676b; border: 1px solid #e2dfd7; }
     .status.warn { background: #fff6e5; color: #7a4b00; border: 1px solid #f0d29c; }
-    .field { margin-bottom: 7px; }
-    .field label { display: block; font-size: 11px; color: #5a676b; margin-bottom: 3px; }
-    .field input { width: 100%; padding: 6px 8px; border: 1px solid #d4cfc4; border-radius: 7px; font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #162022; background: #fff; }
-    .field input:focus { outline: 2px solid rgba(15, 92, 110, 0.25); border-color: #0f5c6e; }
+    .field { margin-bottom: 8px; }
+    .field label { display: flex; justify-content: space-between; font-size: 11px; color: #5a676b; margin-bottom: 3px; }
+    .field input, .field select { width: 100%; padding: 6px 8px; border: 1px solid #d4cfc4; border-radius: 7px; font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #162022; background: #fff; }
+    .field select { font-family: system-ui, -apple-system, sans-serif; }
+    .field input:focus, .field select:focus { outline: 2px solid rgba(15, 92, 110, 0.25); border-color: #0f5c6e; }
     .row { display: flex; gap: 6px; margin-bottom: 6px; }
     button { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid #cfc9bc; background: #fff; color: #162022; font: inherit; font-size: 12px; cursor: pointer; }
     button.primary { background: #0f5c6e; color: #fff; border-color: transparent; font-weight: 600; }
     button.danger { background: #c53030; color: #fff; border-color: transparent; font-weight: 600; }
+    button.compact { flex: 0 0 auto; padding: 7px 10px; }
     button:disabled { opacity: .5; cursor: default; }
-    .stats { display: flex; justify-content: space-between; font-size: 11px; color: #47585c; margin: 6px 0; padding: 5px 8px; background: #f5f9f7; border-radius: 6px; }
+    .room-pill { margin: 0 0 8px; padding: 7px 9px; border-radius: 8px; background: #f4f8f6; border: 1px solid #d0e7da; font-size: 12px; }
+    .room-pill-title { font-weight: 600; color: #163d28; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .room-pill-url { font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: #466153; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .stats { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: #47585c; margin: 7px 0; padding: 5px 8px; background: #f5f9f7; border-radius: 6px; }
     .invite-box { margin-top: 8px; padding: 7px 8px; border-radius: 7px; background: #eef6f8; border: 1px solid #c2dfe6; }
     .invite-url { font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; color: #0f4654; margin-bottom: 6px; }
-    .check { display: flex; align-items: center; gap: 6px; margin: 6px 0 8px; font-size: 12px; cursor: pointer; }
+    .check { display: flex; align-items: center; gap: 6px; margin: 6px 0 9px; font-size: 12px; cursor: pointer; }
     code { display: block; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #f3efe6; font-size: 11px; word-break: break-all; }
     .msg { margin: 6px 0 0; font-size: 11.5px; color: #0f5c6e; min-height: 1.2em; word-break: break-word; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
-  <h1>Chronolog Browser</h1>
+  <h1>
+    <span>Chronolog Browser</span>
+    <span id="global-badge" class="badge hidden">LIVE</span>
+  </h1>
   <div id="url" class="url">Reading current tab…</div>
 
-  <!-- Instant Extension-Native Tab Hosting (No Playwright) -->
-  <section id="host-card" class="card">
+  <!-- 3 Crisp Hosting Modes -->
+  <nav class="tabs" role="tablist" aria-label="Hosting mode">
+    <button id="tab-room" class="tab-btn active" role="tab" aria-selected="true" type="button">
+      <span id="dot-room" class="dot"></span>Room Tab
+    </button>
+    <button id="tab-bridge" class="tab-btn" role="tab" aria-selected="false" type="button">
+      <span id="dot-bridge" class="dot"></span>Local Bridge
+    </button>
+    <button id="tab-companion" class="tab-btn" role="tab" aria-selected="false" type="button">
+      <span id="dot-companion" class="dot"></span>Companion
+    </button>
+  </nav>
+
+  <!-- Mode 1: Instant Host in Open Room Tab (Zero CLI, Zero Playwright) -->
+  <section id="panel-room" class="card" role="tabpanel">
     <h2>
-      <span>Instant Host This Tab (No Playwright)</span>
-      <span id="host-badge" class="badge hidden">LIVE</span>
+      <span>Instant Host in Open Room Tab</span>
+      <span class="badge">Zero CLI</span>
     </h2>
-    <div id="host-status" class="status wait">Checking local bridge (127.0.0.1:47891)…</div>
+    <p class="sub">Zero CLI, zero Playwright — streams this tab directly into your open Chronolog / Tendril room tab.</p>
+
+    <div id="room-status" class="status wait">Scanning open tabs for a Chronolog room…</div>
+
+    <div id="room-detected-single" class="room-pill hidden">
+      <div id="room-single-title" class="room-pill-title"></div>
+      <div id="room-single-url" class="room-pill-url"></div>
+    </div>
+
+    <div id="room-select-wrap" class="field hidden">
+      <label for="room-select">Target open room tab</label>
+      <select id="room-select"></select>
+    </div>
+
+    <div class="row">
+      <button id="room-host-toggle" class="primary" disabled>Host in Open Room Tab</button>
+      <button id="room-refresh" class="compact" type="button" title="Rescan open tabs">Refresh</button>
+    </div>
+
+    <div id="room-stats" class="stats hidden">
+      <span>Snapshots: <strong id="room-snap-count">0</strong></span>
+      <span>CDN CSS: <strong id="room-cdn-count">0</strong></span>
+      <span id="room-conn-state">Connected</span>
+    </div>
+
+    <p id="room-msg" class="msg"></p>
+  </section>
+
+  <!-- Mode 2: Instant Host via Local Bridge (Authenticated) -->
+  <section id="panel-bridge" class="card hidden" role="tabpanel">
+    <h2>
+      <span>Instant Host via Local Bridge</span>
+      <span class="badge">Auth</span>
+    </h2>
+    <p class="sub">Authenticated relay over localhost with Bearer token / pairing code (no Playwright).</p>
+
+    <div id="bridge-status" class="status wait">Checking local bridge (127.0.0.1:47891)…</div>
 
     <div class="field">
       <label for="bridge-url">Bridge URL</label>
       <input id="bridge-url" type="url" value="http://127.0.0.1:47891" placeholder="http://127.0.0.1:47891" spellcheck="false">
     </div>
     <div class="field">
-      <label for="bridge-token">Bearer token (optional)</label>
-      <input id="bridge-token" type="password" placeholder="Optional bridge auth token" autocomplete="off">
+      <label for="bridge-token"><span>Pairing code / Bearer token</span><span>Required</span></label>
+      <input id="bridge-token" type="password" placeholder="Paste pairing code from local bridge" autocomplete="off">
     </div>
 
     <div class="row">
-      <button id="host-toggle" class="primary" disabled>Start Hosting</button>
+      <button id="bridge-host-toggle" class="primary" disabled>Start Bridge Hosting</button>
     </div>
 
-    <div id="host-stats" class="stats hidden">
-      <span>Snapshots sent: <strong id="snap-count">0</strong></span>
-      <span id="bridge-state">Connecting…</span>
+    <div id="bridge-stats" class="stats hidden">
+      <span>Snapshots: <strong id="bridge-snap-count">0</strong></span>
+      <span>CDN CSS: <strong id="bridge-cdn-count">0</strong></span>
+      <span id="bridge-conn-state">Connecting…</span>
     </div>
 
     <div id="invite-box" class="invite-box hidden">
       <div id="invite-url" class="invite-url"></div>
       <div class="row" style="margin-bottom:0">
-        <button id="copy-invite" class="primary">Copy Invite Link</button>
+        <button id="copy-invite" class="primary" type="button">Copy Invite Link</button>
       </div>
     </div>
 
-    <p id="host-msg" class="msg"></p>
+    <p id="bridge-msg" class="msg"></p>
   </section>
 
-  <!-- Existing Tendril Companion Launcher -->
-  <section class="card" style="margin-bottom:0">
-    <h2>Tendril Companion</h2>
+  <!-- Mode 3: Tendril Companion (Full Sandbox Mode) -->
+  <section id="panel-companion" class="card hidden" role="tabpanel">
+    <h2>
+      <span>Tendril Companion</span>
+      <span class="badge">Full Sandbox</span>
+    </h2>
+    <p class="sub">Launch or send this tab to your local Tendril desktop companion (<code>127.0.0.1:4174</code>).</p>
+
     <div id="status" class="status wait">Checking for local companion…</div>
     <label class="check"><input id="mirror" type="checkbox"> Mirror my exact view (best for signed-in feeds &amp; strict sites)</label>
     <div class="row">
       <button id="share" class="primary" disabled>Send to shared room</button>
-      <button id="launch">Launch app</button>
+      <button id="launch" type="button">Launch app</button>
     </div>
     <code id="cmd"></code>
     <p id="msg" class="msg"></p>

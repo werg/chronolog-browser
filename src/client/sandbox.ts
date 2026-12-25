@@ -38,7 +38,9 @@ export interface SandboxHandlers {
   onPicking?(box: { x: number; y: number; width: number; height: number } | null): void
   onPicked?(hide: { selector: string; label: string; mode?: 'hide' | 'blur' }): void
   /** The user clipped an entity/card to the multi-tab Synthesis Board. */
-  onClipped?(card: { url: string; title: string; text: string; image?: string; anchor?: Anchor }): void
+  onClipped?(card: { url: string; title: string; text: string; image?: string; structuredHtml?: string; anchor?: Anchor }): void
+  /** A lens actionGuard intercepted a destructive click/submit and needs host confirmation UI. */
+  onGuardConfirm?(req: { id: string; guard: { id: string; selector: string; message: string }; label: string }): void
   /** The user selected text and may choose to highlight it for everyone. */
   onSelected?(selection: { quote: string; at?: Anchor } | null): void
   /** The hoster opened or closed a native file picker. */
@@ -263,7 +265,8 @@ export class Sandbox {
         })
       case 'picking': return doc.frame.length ? undefined : this.on.onPicking?.(m.box ?? null)
       case 'picked': return doc.frame.length ? undefined : this.on.onPicked?.({ selector: String(m.selector).slice(0, 400), label: String(m.label).slice(0, 80), mode: m.mode === 'blur' ? 'blur' : 'hide' })
-      case 'clipped': return doc.frame.length ? undefined : this.on.onClipped?.(m.card as { url: string; title: string; text: string; image?: string; anchor?: Anchor })
+      case 'clipped': return doc.frame.length ? undefined : this.on.onClipped?.(m.card as { url: string; title: string; text: string; image?: string; structuredHtml?: string; anchor?: Anchor })
+      case 'guard-confirm': return doc.frame.length ? undefined : this.on.onGuardConfirm?.({ id: String(m.id ?? ''), guard: m.guard as { id: string; selector: string; message: string }, label: String(m.label ?? '') })
       case 'selected': return doc.frame.length ? undefined : this.on.onSelected?.(m.quote ? { quote: String(m.quote).slice(0, 160), at: m.at as Anchor | undefined } : null)
       case 'file-picking': return this.on.onFilePicking?.(Boolean(m.on))
       case 'mirror-input': return this.on.onMirrorInput?.(m.input as Record<string, unknown>)
@@ -343,16 +346,26 @@ export class Sandbox {
     }
   }
 
-  /** Patches a mirrored page's DOM in place without reloading the iframe (with optional WebGL canvas frames). */
-  async patchMirror(head: PageHead, html: string, canvasFrames?: CanvasFrame[]): Promise<void> {
+  /** Patches a mirrored page's DOM in place without reloading the iframe (with optional WebGL canvas frames & incremental patches). */
+  async patchMirror(head: PageHead, html: string, canvasFrames?: CanvasFrame[], incremental?: { patches?: Array<{ selector: string; text?: string; attrs?: Record<string, string | null> }> }): Promise<void> {
     if (this.closed || !this.mirror) return
     const doc = this.docs.get('')
     if (!doc) return
     const blobs = await this.fresh(doc, head.needs.flatMap(n => (n.hash ? [n.hash] : [])))
     if (this.closed) return
     for (const [hash] of blobs) doc.has.add(hash)
-    this.tell([], { t: 'mirror-patch', html, blobs, needs: head.needs, ...(canvasFrames?.length ? { canvasFrames } : {}) })
+    this.tell([], {
+      t: 'mirror-patch',
+      html,
+      blobs,
+      needs: head.needs,
+      ...(canvasFrames?.length ? { canvasFrames } : {}),
+      ...(incremental?.patches?.length ? { incremental: true, patches: incremental.patches } : {}),
+    })
   }
+
+  /** Replies to a sandbox actionGuard confirmation prompt so the runtime can replay or cancel the action. */
+  replyGuard(id: string, allowed: boolean): void { this.tell([], { t: 'guard-reply', id, allowed }) }
 
   /** Applies active shared multiplayer Web Lenses to all frames in this sandbox. */
   setLenses(lenses: SharedLens[]): void {

@@ -940,6 +940,8 @@ export class SiteBrowser extends EventEmitter {
     const place = await this.place(world)
     await this.checkBefore(place, url)
     const page = await this.fresh(place)
+    // Preserve WebGL drawing buffers so Google Maps, Mapbox GL, Three.js, and photo editors capture crisp frames.
+    await page.addInitScript(preserveWebglHere).catch(() => {})
     if (this.options.block) {
       await page.route('**/*', route => {
         const req = route.request()
@@ -1121,54 +1123,102 @@ function snapshotHere(): string {
   return `<!doctype html>${document.documentElement.outerHTML}`
 }
 
+function preserveWebglHere(): void {
+  const g = globalThis as unknown as { __cb_webgl_preserve?: boolean }
+  if (g.__cb_webgl_preserve) return
+  g.__cb_webgl_preserve = true
+  const wrap = (proto: { getContext?: (...a: unknown[]) => unknown } | undefined): void => {
+    if (!proto || typeof proto.getContext !== 'function') return
+    const orig = proto.getContext
+    proto.getContext = function (type: unknown, attrs?: unknown, ...rest: unknown[]) {
+      if (typeof type === 'string' && /^(?:webgl2?|experimental-webgl2?)$/i.test(type)) {
+        return orig.call(this, type, { ...(attrs && typeof attrs === 'object' ? (attrs as Record<string, unknown>) : {}), preserveDrawingBuffer: true }, ...rest)
+      }
+      return orig.call(this, type, attrs, ...rest)
+    }
+  }
+  wrap(globalThis.HTMLCanvasElement?.prototype as unknown as { getContext?: (...a: unknown[]) => unknown })
+  wrap((globalThis as unknown as { OffscreenCanvas?: { prototype: { getContext?: (...a: unknown[]) => unknown } } }).OffscreenCanvas?.prototype)
+}
+
 function mirrorShotHere(): { url: string; title: string; html: string; viewport: { w: number; h: number }; canvasFrames: Array<{ id: string; w: number; h: number; dataUrl: string }> } {
   const secretSel = 'input[type="password" i],[autocomplete*="cc-" i],[autocomplete*="-password" i],[autocomplete="one-time-code" i],[data-chronolog-redact],[data-sensitive]'
-  const clone = document.documentElement.cloneNode(true) as HTMLElement
-  clone.querySelectorAll('script, noscript').forEach(n => n.remove())
-  const origInputs = document.querySelectorAll('input, textarea, select')
-  const cloneInputs = clone.querySelectorAll('input, textarea, select')
-  origInputs.forEach((orig, i) => {
-    const copy = cloneInputs[i]
-    if (!copy || orig.closest(secretSel)) {
-      if (copy?.hasAttribute('value')) copy.setAttribute('value', '')
-      return
-    }
-    if (orig instanceof HTMLInputElement) {
-      if (orig.type === 'checkbox' || orig.type === 'radio') {
-        if (orig.checked) copy.setAttribute('checked', '')
-        else copy.removeAttribute('checked')
-      } else copy.setAttribute('value', orig.value)
-    } else if (orig instanceof HTMLTextAreaElement) copy.textContent = orig.value
-    else if (orig instanceof HTMLSelectElement && copy instanceof HTMLSelectElement) {
-      Array.from(orig.options).forEach((o, j) => {
-        if (copy.options[j]) copy.options[j].selected = o.selected
-      })
-    }
-  })
-  // Hybrid WebGL/2D Canvas Track: tag up to 4 visible canvases and capture throttled WebP/PNG snapshots.
   const canvasFrames: Array<{ id: string; w: number; h: number; dataUrl: string }> = []
-  const origCanvases = document.querySelectorAll('canvas')
-  const cloneCanvases = clone.querySelectorAll('canvas')
-  origCanvases.forEach((orig, i) => {
-    if (canvasFrames.length >= 4) return
-    const copy = cloneCanvases[i]
-    if (!copy || !orig.width || !orig.height) return
-    const rect = orig.getBoundingClientRect()
-    if (rect.width < 16 || rect.height < 16) return
-    const cid = orig.getAttribute('data-cb-canvas-id') || `c${i}`
-    copy.setAttribute('data-cb-canvas-id', cid)
-    try {
-      let dataUrl = orig.toDataURL('image/webp', 0.72)
-      if (!dataUrl || dataUrl === 'data:,' || dataUrl.length > 256_000) dataUrl = orig.toDataURL('image/jpeg', 0.68)
-      if (dataUrl && dataUrl !== 'data:,' && dataUrl.length <= 256_000) {
-        canvasFrames.push({ id: cid, w: orig.width, h: orig.height, dataUrl })
+  let canvasIdx = 0
+
+  const cloneTree = (node: Node): Node | null => {
+    if (node.nodeType === 3) return document.createTextNode(node.nodeValue ?? '')
+    if (node.nodeType !== 1) return null
+    const el = node as Element
+    const tag = el.tagName.toLowerCase()
+    if (tag === 'script' || tag === 'noscript') return null
+    const copy = el.cloneNode(false) as Element
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+      if (el.closest(secretSel)) {
+        if (copy.hasAttribute('value')) copy.setAttribute('value', '')
+      } else if (el instanceof HTMLInputElement) {
+        if (el.type === 'checkbox' || el.type === 'radio') {
+          if (el.checked) copy.setAttribute('checked', '')
+          else copy.removeAttribute('checked')
+        } else copy.setAttribute('value', el.value)
+      } else if (el instanceof HTMLTextAreaElement) {
+        copy.textContent = el.value
+        return copy
       }
-    } catch { /* tainted cross-origin canvas */ }
-  })
+    } else if (el instanceof HTMLOptionElement) {
+      if (el.selected) copy.setAttribute('selected', '')
+      else copy.removeAttribute('selected')
+    } else if (el instanceof HTMLCanvasElement && canvasFrames.length < 4 && el.width && el.height) {
+      const rect = el.getBoundingClientRect()
+      if (rect.width >= 16 && rect.height >= 16) {
+        const cid = el.getAttribute('data-cb-canvas-id') || `c${canvasIdx++}`
+        copy.setAttribute('data-cb-canvas-id', cid)
+        try {
+          let dataUrl = el.toDataURL('image/webp', 0.72)
+          if (!dataUrl || dataUrl === 'data:,' || dataUrl.length > 256_000) dataUrl = el.toDataURL('image/jpeg', 0.68)
+          if (dataUrl && dataUrl !== 'data:,' && dataUrl.length <= 256_000) {
+            canvasFrames.push({ id: cid, w: el.width, h: el.height, dataUrl })
+          }
+        } catch { /* tainted cross-origin canvas */ }
+      }
+    }
+    // Declarative Shadow DOM serialization (preserves YouTube, Reddit, Lit/Shoelace Web Components!)
+    if (el.shadowRoot) {
+      const tpl = document.createElement('template')
+      tpl.setAttribute('shadowrootmode', 'open')
+      const adopted = (el.shadowRoot as ShadowRoot & { adoptedStyleSheets?: CSSStyleSheet[] }).adoptedStyleSheets
+      if (adopted?.length) {
+        let css = ''
+        for (const sheet of adopted) {
+          try {
+            for (const rule of sheet.cssRules) css += `${rule.cssText}\n`
+          } catch { /* cross-origin sheet */ }
+        }
+        if (css) {
+          const st = document.createElement('style')
+          st.setAttribute('data-cb-adopted-css', '1')
+          st.textContent = css
+          tpl.content.appendChild(st)
+        }
+      }
+      for (const sChild of el.shadowRoot.childNodes) {
+        const clonedShadow = cloneTree(sChild)
+        if (clonedShadow) tpl.content.appendChild(clonedShadow)
+      }
+      copy.appendChild(tpl)
+    }
+    for (const child of el.childNodes) {
+      const cloned = cloneTree(child)
+      if (cloned) copy.appendChild(cloned)
+    }
+    return copy
+  }
+
+  const root = cloneTree(document.documentElement) as HTMLElement | null
   return {
     url: location.href,
     title: document.title,
-    html: `<!doctype html>${clone.outerHTML}`,
+    html: `<!doctype html>${root ? root.outerHTML : document.documentElement.outerHTML}`,
     viewport: { w: window.innerWidth, h: window.innerHeight },
     canvasFrames,
   }

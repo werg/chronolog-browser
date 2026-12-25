@@ -2,6 +2,7 @@
 // Plays a recorded page back: the page runs again, in the same sandbox and with the same runtime,
 // and gets its answers from the log instead of the site. Nothing leaves this computer.
 import { questionOf } from '../shared/requests.js'
+import type { RecordedRequest } from '../shared/workflow-export.js'
 import { decodeFrame, type Frame, type Head } from '../shared/wire.js'
 import type { PageHead, PageOp, PageRecord } from '../types.js'
 import { hashesOf, type ContentStore } from './recorder.js'
@@ -29,6 +30,7 @@ interface Answer { head: Head; body: Uint8Array }
 
 export class Recording {
   readonly ops: PageOp[] = []
+  readonly requests: RecordedRequest[] = []
   readonly moments: Moment[] = []
   readonly answers = new Map<string, Answer[]>()
   readonly loose = new Map<string, Answer[]>()
@@ -88,11 +90,35 @@ export class Recording {
         const wanted = new Set(head.hashes as string[])
         for (const f of await pack(head.ref)) if (f.head.t === 'blob' && wanted.has(String(f.head.hash))) this.downloads.add(f)
       } else if (head.t === 'answer') {
-        const answer = { head: head.reply as Head, body }
+        const reply = head.reply as Head
+        const answer = { head: reply, body }
         const all = this.answers.get(String(head.key)) ?? []
         all[Number(head.n)] = answer
         this.answers.set(String(head.key), all)
         this.loose.set(String(head.loose), [...(this.loose.get(String(head.loose)) ?? []), answer])
+        const reqMeta = head.req as { method?: string; url?: string; writes?: boolean; op?: string | null } | undefined
+        if (reqMeta?.url) {
+          this.requests.push({
+            url: reqMeta.url,
+            method: reqMeta.method || 'GET',
+            status: typeof reply?.status === 'number' ? reply.status : undefined,
+            op: reqMeta.op ?? (typeof head.after === 'string' ? head.after : null),
+            // Encode write classification when body isn't stored so exportWorkflowFromLog still detects mutations.
+            body: reqMeta.writes && /^(?:POST|PUT|PATCH|DELETE)$/i.test(reqMeta.method || '') ? new TextEncoder().encode('mutation') : null,
+          })
+        } else if (typeof head.loose === 'string' && /^(?:[A-Z]+\s+https?:\/\/|\S+\s+(?:POST|PUT|PATCH|DELETE)\s+https?:\/\/)/.test(head.loose)) {
+          const parts = head.loose.split(' ')
+          const method = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(parts[0] ?? '') ? parts[0]! : (parts[1] ?? 'GET')
+          const url = parts.find(p => /^https?:\/\//.test(p)) ?? ''
+          if (url) {
+            this.requests.push({
+              url,
+              method,
+              status: typeof reply?.status === 'number' ? reply.status : undefined,
+              op: typeof head.after === 'string' ? head.after : null,
+            })
+          }
+        }
       } else if (head.t === 'part' || head.t.startsWith('ws-')) {
         const after = String(head.after ?? '')
         byAction.set(after, [...(byAction.get(after) ?? []), { atMs: Number(head.at) || 0, frame }])

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // On-demand content script for Extension-Native Tab Hosting (no Playwright required).
-// Captures privacy-redacted DOM + inlined same-origin CSS + hybrid WebGL/2D canvas frames
-// and dispatches remote guest inputs onto the real hosted tab.
+// Captures privacy-redacted DOM (with Declarative Shadow DOM + adoptedStyleSheets),
+// inlined same-origin CSS, cross-origin CDN stylesheet hrefs, hybrid WebGL/2D canvas frames,
+// adaptive backpressure, and compact incremental patch metadata, and dispatches remote guest
+// inputs onto the real hosted tab.
 (() => {
   if (window.__cbHostCaptureInstalled) return
   window.__cbHostCaptureInstalled = true
@@ -17,13 +19,29 @@
 
   const BANNER_ATTR = 'data-cb-host-banner'
   const BANNER_SELECTOR = `[${BANNER_ATTR}]`
-  const MUTATION_DEBOUNCE_MS = 300
+
+  // Adaptive backpressure tiers (ms)
+  const DEBOUNCE_CALM_MS = 300
+  const DEBOUNCE_MODERATE_MS = 650
+  const DEBOUNCE_HEAVY_MS = 1200
+  const DOM_MODERATE_BYTES = 100 * 1024
+  const DOM_HEAVY_BYTES = 250 * 1024
+  const MUTATION_WINDOW_MS = 3000
+  const MUTATION_MODERATE_RATE = 15
+  const MUTATION_HEAVY_RATE = 45
+
+  // Compact incremental patch thresholds
+  const INCREMENTAL_MIN_HTML_CHARS = 32_000
+  const INCREMENTAL_MAX_CHANGED = 20
+
   const INPUT_FOLLOWUP_MS = 120
   const HEARTBEAT_MS = 1500
   const CANVAS_THROTTLE_MS = 500
   const MAX_CANVASES = 4
   const MAX_CANVAS_DATA_BYTES = 256 * 1024
   const MAX_INLINED_CSS_CHARS = 1_500_000
+  const MAX_SHADOW_CSS_CHARS = 250_000
+  const MAX_CLONE_DEPTH = 64
 
   let active = false
   let allowRemoteSecretTyping = false
@@ -34,6 +52,15 @@
   let bannerEl = null
   let lastCanvasCaptureAt = 0
   let canvasCache = new WeakMap()
+
+  // Adaptive backpressure state
+  let mutationTimestamps = []
+  let lastSnapshotBytes = 0
+  let ewmaSnapshotBytes = 0
+
+  // Incremental change tracking since last pushed snapshot
+  let pendingStructuralChange = false
+  let pendingChangedElements = new Map()
 
   // Fast deterministic 53-bit hash for snapshot deduplication.
   function cyrb53(str, seed = 0) {
@@ -81,7 +108,7 @@
     if (/^\s*data:/i.test(raw)) return raw
     return raw
       .split(',')
-      .map(entry => {
+      .map((entry) => {
         const parts = entry.trim().split(/\s+/)
         if (!parts[0]) return entry
         parts[0] = resolveAbsoluteUrl(parts[0], base)
@@ -101,33 +128,261 @@
     })
   }
 
-  function collectInlinedCss(baseURI) {
+  function escapeStyleText(css) {
+    return css.replace(/<\/style/gi, '<\\/style')
+  }
+
+  function recordExternalStylesheet(href, baseURI, externalSet) {
+    if (!href || typeof href !== 'string') return
+    const abs = resolveAbsoluteUrl(href, baseURI)
+    if (abs && /^https?:\/\//i.test(abs)) {
+      externalSet.add(abs)
+    }
+  }
+
+  function serializeStyleSheetRules(sheet, baseURI, maxChars) {
+    if (!sheet || sheet.disabled) return { css: '', blocked: false }
+    let rules
+    try {
+      rules = sheet.cssRules
+    } catch {
+      return { css: '', blocked: true }
+    }
+    if (!rules || !rules.length) return { css: '', blocked: false }
+    const sheetBase = sheet.href || baseURI
     const chunks = []
     let total = 0
-    for (const sheet of Array.from(document.styleSheets || [])) {
-      if (sheet.disabled) continue
-      if (sheet.ownerNode && isBannerNode(sheet.ownerNode)) continue
-      let rules
-      try {
-        rules = sheet.cssRules
-      } catch {
-        // Cross-origin stylesheet (SecurityError) — skip gracefully.
-        continue
+    for (let i = 0; i < rules.length; i++) {
+      const text = rewriteCssUrls(rules[i].cssText, sheetBase)
+      if (!text) continue
+      if (total + text.length + 1 > maxChars) break
+      chunks.push(text)
+      total += text.length + 1
+    }
+    return { css: chunks.join('\n'), blocked: false }
+  }
+
+  function collectInlinedCss(baseURI, externalSet) {
+    const chunks = []
+    let total = 0
+
+    const processSheet = (sheet) => {
+      if (!sheet || sheet.disabled) return
+      if (sheet.ownerNode && isBannerNode(sheet.ownerNode)) return
+      const remaining = MAX_INLINED_CSS_CHARS - total
+      if (remaining <= 0) return
+      const { css, blocked } = serializeStyleSheetRules(sheet, baseURI, remaining)
+      if (blocked) {
+        const href = sheet.href || sheet.ownerNode?.getAttribute?.('href') || ''
+        recordExternalStylesheet(href, baseURI, externalSet)
+        return
       }
-      if (!rules || !rules.length) continue
-      const sheetBase = sheet.href || baseURI
-      for (let i = 0; i < rules.length; i++) {
-        const text = rewriteCssUrls(rules[i].cssText, sheetBase)
-        if (!text) continue
-        if (total + text.length + 1 > MAX_INLINED_CSS_CHARS) {
-          return chunks.join('\n')
-        }
-        chunks.push(text)
-        total += text.length + 1
+      if (css) {
+        chunks.push(css)
+        total += css.length + 1
+      }
+    }
+
+    for (const sheet of Array.from(document.styleSheets || [])) {
+      processSheet(sheet)
+      if (total >= MAX_INLINED_CSS_CHARS) break
+    }
+    if (total < MAX_INLINED_CSS_CHARS && Array.isArray(document.adoptedStyleSheets)) {
+      for (const sheet of document.adoptedStyleSheets) {
+        processSheet(sheet)
+        if (total >= MAX_INLINED_CSS_CHARS) break
       }
     }
     return chunks.join('\n')
   }
+
+  // ---- Adaptive Backpressure ----
+
+  function pruneMutationWindow(now) {
+    const cutoff = now - MUTATION_WINDOW_MS
+    let i = 0
+    while (i < mutationTimestamps.length && mutationTimestamps[i] < cutoff) i++
+    if (i > 0) mutationTimestamps = mutationTimestamps.slice(i)
+  }
+
+  function recordMutationsForBackpressure(count) {
+    const now = Date.now()
+    pruneMutationWindow(now)
+    const add = Math.min(count, 25)
+    for (let i = 0; i < add; i++) mutationTimestamps.push(now)
+    if (mutationTimestamps.length > 250) {
+      mutationTimestamps = mutationTimestamps.slice(-250)
+    }
+  }
+
+  function getAdaptiveBackpressure() {
+    const now = Date.now()
+    pruneMutationWindow(now)
+    const rate = mutationTimestamps.length
+    const effectiveBytes = Math.max(lastSnapshotBytes, ewmaSnapshotBytes)
+
+    if (effectiveBytes > DOM_HEAVY_BYTES || rate >= MUTATION_HEAVY_RATE) {
+      return { debounceMs: DEBOUNCE_HEAVY_MS, tier: 'heavy' }
+    }
+    if (effectiveBytes > DOM_MODERATE_BYTES || rate >= MUTATION_MODERATE_RATE) {
+      return { debounceMs: DEBOUNCE_MODERATE_MS, tier: 'moderate' }
+    }
+    return { debounceMs: DEBOUNCE_CALM_MS, tier: 'calm' }
+  }
+
+  function updateSnapshotSizeMetrics(htmlLength) {
+    // Approximate UTF-8 byte length (conservative upper bound for ASCII/Latin DOM).
+    lastSnapshotBytes = htmlLength
+    ewmaSnapshotBytes = ewmaSnapshotBytes === 0 ? htmlLength : Math.round(ewmaSnapshotBytes * 0.6 + htmlLength * 0.4)
+  }
+
+  // ---- Incremental Change Tracking ----
+
+  function identifyKeyedElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null
+    // Only consider elements in the main document tree so document.querySelectorAll is unambiguous.
+    if (el.getRootNode && el.getRootNode() !== document) return null
+
+    const candidates = []
+    if (el.id) {
+      candidates.push(`#${CSS.escape(el.id)}`)
+    }
+    const testId = el.getAttribute('data-testid')
+    if (testId) {
+      candidates.push(`[data-testid="${CSS.escape(testId)}"]`)
+    }
+    const dataKey = el.getAttribute('data-key')
+    if (dataKey) {
+      candidates.push(`[data-key="${CSS.escape(dataKey)}"]`)
+    }
+    const dataId = el.getAttribute('data-id')
+    if (dataId) {
+      candidates.push(`[data-id="${CSS.escape(dataId)}"]`)
+    }
+    const nameAttr = el.getAttribute('name')
+    if (nameAttr && el.localName) {
+      candidates.push(`${el.localName}[name="${CSS.escape(nameAttr)}"]`)
+    }
+
+    for (const selector of candidates) {
+      try {
+        if (document.querySelectorAll(selector).length === 1) {
+          return selector
+        }
+      } catch {
+        // Ignore invalid selector.
+      }
+    }
+    return null
+  }
+
+  function trackMutationsForIncremental(mutations) {
+    for (const m of mutations) {
+      if (isBannerNode(m.target)) continue
+      if (pendingStructuralChange) return
+
+      if (m.type === 'childList') {
+        pendingStructuralChange = true
+        return
+      }
+
+      if (m.type === 'characterData') {
+        const el = m.target.parentElement
+        if (!el || isBannerNode(el)) continue
+        if (isSecretElement(el)) continue
+        // Mixed element+text children require full sync to preserve child ordering.
+        if (el.childElementCount > 0) {
+          pendingStructuralChange = true
+          return
+        }
+        const selector = identifyKeyedElement(el)
+        if (!selector) {
+          pendingStructuralChange = true
+          return
+        }
+        let entry = pendingChangedElements.get(el)
+        if (!entry) {
+          if (pendingChangedElements.size >= INCREMENTAL_MAX_CHANGED) {
+            pendingStructuralChange = true
+            return
+          }
+          entry = { selector, textChanged: false, attrs: new Set() }
+          pendingChangedElements.set(el, entry)
+        }
+        entry.textChanged = true
+        continue
+      }
+
+      if (m.type === 'attributes') {
+        const el = m.target
+        if (!el || el.nodeType !== Node.ELEMENT_NODE || isBannerNode(el)) continue
+        if (isSecretElement(el)) continue
+        const attrName = m.attributeName
+        if (!attrName || /^on/i.test(attrName)) continue
+        const selector = identifyKeyedElement(el)
+        if (!selector) {
+          pendingStructuralChange = true
+          return
+        }
+        let entry = pendingChangedElements.get(el)
+        if (!entry) {
+          if (pendingChangedElements.size >= INCREMENTAL_MAX_CHANGED) {
+            pendingStructuralChange = true
+            return
+          }
+          entry = { selector, textChanged: false, attrs: new Set() }
+          pendingChangedElements.set(el, entry)
+        }
+        entry.attrs.add(attrName)
+      }
+    }
+  }
+
+  function buildIncrementalPatches(baseURI) {
+    if (pendingStructuralChange) return null
+    if (pendingChangedElements.size === 0 || pendingChangedElements.size >= INCREMENTAL_MAX_CHANGED) {
+      return null
+    }
+
+    const patches = []
+    for (const [el, info] of pendingChangedElements.entries()) {
+      if (!el.isConnected || isSecretElement(el)) continue
+      const patch = { selector: info.selector }
+      if (info.textChanged) {
+        patch.text = el.textContent ?? ''
+      }
+      if (info.attrs.size > 0) {
+        const attrs = {}
+        for (const name of info.attrs) {
+          if (!el.hasAttribute(name)) {
+            attrs[name] = null
+            continue
+          }
+          let val = el.getAttribute(name)
+          if (name === 'href' || name === 'src' || name === 'poster' || name === 'action') {
+            val = resolveAbsoluteUrl(val, baseURI)
+          } else if (name === 'srcset') {
+            val = resolveSrcset(val, baseURI)
+          }
+          attrs[name] = val
+        }
+        patch.attrs = attrs
+      }
+      patches.push(patch)
+    }
+
+    if (patches.length === 0 || patches.length >= INCREMENTAL_MAX_CHANGED) {
+      return null
+    }
+    return patches
+  }
+
+  function resetIncrementalState() {
+    pendingStructuralChange = false
+    pendingChangedElements.clear()
+  }
+
+  // ---- Hybrid WebGL / 2D Canvas Capture ----
 
   function isCanvasBlankOrTainted(canvas) {
     try {
@@ -143,7 +398,6 @@
       }
       return true
     } catch {
-      // Tainted cross-origin canvas or unreadable GPU surface.
       return true
     }
   }
@@ -158,7 +412,6 @@
           return null
         }
         if (url && url.length <= MAX_CANVAS_DATA_BYTES) return url
-        // If browser ignored webp and emitted PNG, no need to retry webp qualities.
         if (url && !url.startsWith('data:image/webp')) break
       }
       try {
@@ -173,7 +426,6 @@
     const direct = tryEncode(canvas)
     if (direct) return direct
 
-    // Downscale large canvases to stay within the 256 KB cap.
     const srcW = canvas.width || 1
     const srcH = canvas.height || 1
     for (const maxDim of [960, 640, 400]) {
@@ -195,17 +447,16 @@
     return null
   }
 
-  function captureCanvasFrames(origCanvases, cloneCanvases, force) {
+  function captureCanvasFrames(canvasPairs, force) {
     const frames = []
-    if (!origCanvases.length) return frames
+    if (!canvasPairs.length) return frames
 
     const now = Date.now()
     const shouldReencode = force || now - lastCanvasCaptureAt >= CANVAS_THROTTLE_MS
     let encodedAny = false
 
-    for (let i = 0; i < origCanvases.length && frames.length < MAX_CANVASES; i++) {
-      const orig = origCanvases[i]
-      const copy = cloneCanvases[i]
+    for (let i = 0; i < canvasPairs.length && frames.length < MAX_CANVASES; i++) {
+      const { orig, copy } = canvasPairs[i]
       if (!copy || isBannerNode(orig)) continue
       if (orig.width === 0 || orig.height === 0) continue
 
@@ -240,124 +491,227 @@
     return frames
   }
 
-  function serializeSnapshot({ forceCanvas = false } = {}) {
-    const baseURI = document.baseURI || location.href
-    const clone = document.documentElement.cloneNode(true)
+  // ---- Recursive DOM + Declarative Shadow DOM Cloning ----
 
-    // 1. Sync live form controls before removing any nodes so indices match 1-to-1.
-    const origInputs = document.querySelectorAll('input, textarea, select')
-    const cloneInputs = clone.querySelectorAll('input, textarea, select')
-    origInputs.forEach((orig, idx) => {
-      const copy = cloneInputs[idx]
-      if (!copy) return
-      if (isSecretElement(orig)) {
-        if (copy instanceof HTMLInputElement || copy.tagName === 'INPUT') {
-          copy.setAttribute('value', '')
-          copy.removeAttribute('checked')
-        } else if (copy instanceof HTMLTextAreaElement || copy.tagName === 'TEXTAREA') {
-          copy.textContent = ''
-        }
-        return
-      }
-      if (orig instanceof HTMLInputElement) {
-        if (orig.type === 'checkbox' || orig.type === 'radio') {
-          if (orig.checked) copy.setAttribute('checked', '')
-          else copy.removeAttribute('checked')
-        } else if (orig.type !== 'file') {
-          copy.setAttribute('value', orig.value)
-        }
-      } else if (orig instanceof HTMLTextAreaElement) {
-        copy.textContent = orig.value
-      } else if (orig instanceof HTMLSelectElement) {
-        Array.from(orig.options).forEach((opt, j) => {
-          const cOpt = copy.options?.[j]
-          if (!cOpt) return
-          if (opt.selected) cOpt.setAttribute('selected', '')
-          else cOpt.removeAttribute('selected')
-        })
-      }
-    })
+  const URL_ATTRS = ['href', 'src', 'poster', 'action']
 
-    // 2. Hybrid WebGL / 2D canvas capture before stripping nodes so indices match 1-to-1.
-    const origCanvases = document.querySelectorAll('canvas')
-    const cloneCanvases = clone.querySelectorAll('canvas')
-    const canvasFrames = captureCanvasFrames(origCanvases, cloneCanvases, forceCanvas)
-
-    // 3. Strip our floating host banner, scripts, noscripts, and tracking iframes.
-    clone
-      .querySelectorAll(
-        `${BANNER_SELECTOR}, script, noscript, iframe[src*="doubleclick"], iframe[src*="googlesyndication"]`,
-      )
-      .forEach(n => n.remove())
-
-    // 4. Final redaction sweep across all secret inputs and marked sensitive elements.
-    clone.querySelectorAll(SECRET_SELECTOR).forEach(el => {
-      const tag = el.tagName
-      if (tag === 'INPUT') {
-        el.setAttribute('value', '')
-        el.removeAttribute('checked')
-      } else if (tag === 'TEXTAREA') {
-        el.textContent = ''
-      } else {
-        if (el.hasAttribute('value')) el.setAttribute('value', '')
-        el.textContent = ''
-      }
-    })
-
-    // 5. Resolve relative href/src/poster/action/srcset attributes against document.baseURI.
-    const urlAttrs = ['href', 'src', 'poster', 'action']
-    for (const attr of urlAttrs) {
-      clone.querySelectorAll(`[${attr}]`).forEach(el => {
-        const val = el.getAttribute(attr)
+  function rewriteElementUrls(copy, baseURI) {
+    for (const attr of URL_ATTRS) {
+      if (copy.hasAttribute(attr)) {
+        const val = copy.getAttribute(attr)
         const abs = resolveAbsoluteUrl(val, baseURI)
-        if (abs !== val) el.setAttribute(attr, abs)
-      })
+        if (abs !== val) copy.setAttribute(attr, abs)
+      }
     }
-    clone.querySelectorAll('[srcset]').forEach(el => {
-      const val = el.getAttribute('srcset')
+    if (copy.hasAttribute('srcset')) {
+      const val = copy.getAttribute('srcset')
       const abs = resolveSrcset(val, baseURI)
-      if (abs !== val) el.setAttribute('srcset', abs)
-    })
+      if (abs !== val) copy.setAttribute('srcset', abs)
+    }
+  }
 
-    // 6. Inline same-origin CSS rules so guests render identically without external fetches.
-    const inlinedCss = collectInlinedCss(baseURI)
+  function serializeShadowRootTemplate(shadowRoot, ctx, depth) {
+    const tpl = document.createElement('template')
+    tpl.setAttribute('shadowrootmode', 'open')
+
+    // Inline adoptedStyleSheets from this ShadowRoot (best-effort cssRules).
+    const adopted = shadowRoot.adoptedStyleSheets
+    if (adopted && adopted.length) {
+      let shadowCssTotal = 0
+      for (const sheet of Array.from(adopted)) {
+        const remaining = MAX_SHADOW_CSS_CHARS - shadowCssTotal
+        if (remaining <= 0) break
+        const { css, blocked } = serializeStyleSheetRules(sheet, ctx.baseURI, remaining)
+        if (blocked && sheet.href) {
+          recordExternalStylesheet(sheet.href, ctx.baseURI, ctx.externalStylesheets)
+          continue
+        }
+        if (css) {
+          const styleEl = document.createElement('style')
+          styleEl.setAttribute('data-cb-adopted-css', '1')
+          styleEl.textContent = escapeStyleText(css)
+          tpl.content.appendChild(styleEl)
+          shadowCssTotal += css.length
+        }
+      }
+    }
+
+    // Recursively clone all shadow children into the Declarative Shadow DOM template.
+    for (let child = shadowRoot.firstChild; child; child = child.nextSibling) {
+      const clonedChild = cloneNodeDeep(child, ctx, depth + 1)
+      if (clonedChild) tpl.content.appendChild(clonedChild)
+    }
+
+    return tpl
+  }
+
+  function cloneNodeDeep(origNode, ctx, depth = 0) {
+    if (!origNode || depth > MAX_CLONE_DEPTH) return null
+
+    const nodeType = origNode.nodeType
+    if (nodeType === Node.TEXT_NODE || nodeType === Node.COMMENT_NODE || nodeType === Node.CDATA_SECTION_NODE) {
+      return origNode.cloneNode(false)
+    }
+    if (nodeType !== Node.ELEMENT_NODE) {
+      return null
+    }
+
+    if (isBannerNode(origNode)) return null
+
+    const tagUpper = String(origNode.tagName || '').toUpperCase()
+    if (tagUpper === 'SCRIPT' || tagUpper === 'NOSCRIPT') return null
+    if (tagUpper === 'IFRAME') {
+      const src = origNode.getAttribute('src') || ''
+      if (/doubleclick|googlesyndication/i.test(src)) return null
+    }
+
+    // Detect cross-origin <link rel="stylesheet"> whose sheet.cssRules throws SecurityError.
+    if (tagUpper === 'LINK') {
+      const rel = origNode.getAttribute('rel') || ''
+      const href = origNode.getAttribute('href') || ''
+      if (/\bstylesheet\b/i.test(rel) && href && !origNode.disabled) {
+        const media = (origNode.getAttribute('media') || '').trim().toLowerCase()
+        if (media !== 'print') {
+          const sheet = origNode.sheet
+          if (sheet) {
+            try {
+              void sheet.cssRules
+            } catch {
+              recordExternalStylesheet(sheet.href || href, ctx.baseURI, ctx.externalStylesheets)
+            }
+          }
+        }
+      }
+    }
+
+    const copy = origNode.cloneNode(false)
+    rewriteElementUrls(copy, ctx.baseURI)
+
+    // Privacy redaction sweep for secret inputs & marked sensitive elements.
+    const secret = isSecretElement(origNode)
+    if (secret) {
+      if (tagUpper === 'INPUT') {
+        copy.setAttribute('value', '')
+        copy.removeAttribute('checked')
+        return copy
+      }
+      if (tagUpper === 'TEXTAREA') {
+        copy.textContent = ''
+        return copy
+      }
+      if (copy.hasAttribute('value')) copy.setAttribute('value', '')
+      copy.textContent = ''
+      return copy
+    }
+
+    // Sync live form controls (works across both light DOM and Shadow DOM).
+    if (origNode instanceof HTMLInputElement) {
+      if (origNode.type === 'checkbox' || origNode.type === 'radio') {
+        if (origNode.checked) copy.setAttribute('checked', '')
+        else copy.removeAttribute('checked')
+      } else if (origNode.type !== 'file') {
+        copy.setAttribute('value', origNode.value)
+      }
+    } else if (origNode instanceof HTMLTextAreaElement) {
+      copy.textContent = origNode.value
+      return copy
+    } else if (origNode instanceof HTMLOptionElement) {
+      if (origNode.selected) copy.setAttribute('selected', '')
+      else copy.removeAttribute('selected')
+    } else if (tagUpper === 'CANVAS') {
+      ctx.canvases.push({ orig: origNode, copy })
+    }
+
+    // Declarative Shadow DOM serialization when an open shadowRoot is attached.
+    if (origNode.shadowRoot) {
+      const tpl = serializeShadowRootTemplate(origNode.shadowRoot, ctx, depth)
+      copy.appendChild(tpl)
+    }
+
+    // Clone light DOM children.
+    for (let child = origNode.firstChild; child; child = child.nextSibling) {
+      const clonedChild = cloneNodeDeep(child, ctx, depth + 1)
+      if (clonedChild) copy.appendChild(clonedChild)
+    }
+
+    return copy
+  }
+
+  function serializeSnapshot({ force = false, forceCanvas = false } = {}) {
+    const baseURI = document.baseURI || location.href
+    const ctx = {
+      baseURI,
+      canvases: [],
+      externalStylesheets: new Set(),
+    }
+
+    const clone = cloneNodeDeep(document.documentElement, ctx, 0)
+    if (!clone) throw new Error('Could not clone documentElement')
+
+    // Hybrid WebGL / 2D canvas capture (covers both light DOM and Shadow DOM canvases).
+    const canvasFrames = captureCanvasFrames(ctx.canvases, force || forceCanvas)
+
+    // Inline same-origin CSS rules & collect any remaining cross-origin stylesheet URLs.
+    const inlinedCss = collectInlinedCss(baseURI, ctx.externalStylesheets)
     if (inlinedCss) {
       const styleEl = document.createElement('style')
       styleEl.setAttribute('data-cb-inlined', '1')
-      styleEl.textContent = inlinedCss
+      styleEl.textContent = escapeStyleText(inlinedCss)
       const head = clone.querySelector('head')
       if (head) head.appendChild(styleEl)
       else clone.insertBefore(styleEl, clone.firstChild)
     }
 
     const html = '<!doctype html>' + clone.outerHTML
+    updateSnapshotSizeMetrics(html.length)
+
     const viewport = { w: window.innerWidth, h: window.innerHeight }
     const scroll = { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }
+    const externalStylesheets = Array.from(ctx.externalStylesheets)
     const canvasSig = canvasFrames
-      .map(f => `${f.id}:${f.w}x${f.h}:${f.dataUrl.length}:${cyrb53(f.dataUrl)}`)
+      .map((f) => `${f.id}:${f.w}x${f.h}:${f.dataUrl.length}:${cyrb53(f.dataUrl)}`)
       .join('|')
     const hash = cyrb53(`${location.href}\0${document.title}\0${scroll.x},${scroll.y}\0${html}\0${canvasSig}`)
 
-    return {
+    const backpressure = getAdaptiveBackpressure()
+    const snapshot = {
       url: location.href,
       title: document.title,
       html,
       viewport,
       scroll,
       canvasFrames,
+      externalStylesheets,
+      debounceMs: backpressure.debounceMs,
+      backpressureTier: backpressure.tier,
       hash,
       ts: Date.now(),
     }
+
+    // Attach compact incremental patch metadata when only < 20 keyed elements changed
+    // in text/attributes and the document is large (> 32 KB), while always ensuring full sync
+    // on structural changes or forced captures.
+    if (!force && html.length > INCREMENTAL_MIN_HTML_CHARS) {
+      const patches = buildIncrementalPatches(baseURI)
+      if (patches) {
+        snapshot.changedCount = patches.length
+        snapshot.incremental = true
+        snapshot.patches = patches
+      }
+    }
+
+    return snapshot
   }
 
   function pushSnapshot({ force = false } = {}) {
     if (!active && !force) return null
     let snapshot
     try {
-      snapshot = serializeSnapshot({ forceCanvas: force })
+      snapshot = serializeSnapshot({ force, forceCanvas: force })
     } catch {
       return null
     }
+    resetIncrementalState()
     if (!force && snapshot.hash === lastHash) return null
     lastHash = snapshot.hash
     try {
@@ -370,13 +724,14 @@
     return snapshot
   }
 
-  function scheduleCapture(delay = MUTATION_DEBOUNCE_MS) {
+  function scheduleCapture(delay) {
     if (!active) return
+    const waitMs = typeof delay === 'number' ? delay : getAdaptiveBackpressure().debounceMs
     if (debounceTimer) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
       debounceTimer = null
       pushSnapshot({ force: false })
-    }, delay)
+    }, waitMs)
   }
 
   // ---- Remote Input Dispatcher ----
@@ -466,7 +821,7 @@
             ? String(anchor.tag).toLowerCase()
             : 'a, button, input, label, [role="button"], [role="link"], [role="tab"], [role="menuitem"]'
         try {
-          const matches = Array.from(document.querySelectorAll(sel)).filter(el => {
+          const matches = Array.from(document.querySelectorAll(sel)).filter((el) => {
             if (isBannerNode(el)) return false
             const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase()
             return txt === needle || txt.includes(needle)
@@ -486,7 +841,13 @@
     if (typeof x !== 'number' || typeof y !== 'number' || Number.isNaN(x) || Number.isNaN(y)) {
       return null
     }
-    const el = document.elementFromPoint(x, y)
+    let el = document.elementFromPoint(x, y)
+    let depth = 0
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && depth++ < 16) {
+      const inner = el.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === el) break
+      el = inner
+    }
     if (!el || isBannerNode(el)) return null
     return el
   }
@@ -670,10 +1031,13 @@
             const cur = target.value ?? ''
             const start = typeof target.selectionStart === 'number' ? target.selectionStart : cur.length
             const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : cur.length
-            const nextVal = start !== end ? cur.slice(0, start) + cur.slice(end) : cur.slice(0, Math.max(0, start - 1)) + cur.slice(end)
+            const nextVal =
+              start !== end ? cur.slice(0, start) + cur.slice(end) : cur.slice(0, Math.max(0, start - 1)) + cur.slice(end)
             const pos = start !== end ? start : Math.max(0, start - 1)
             setNativeValue(target, nextVal)
-            try { target.setSelectionRange(pos, pos) } catch {}
+            try {
+              target.setSelectionRange(pos, pos)
+            } catch {}
             emitInputEvents(target, { data: null, inputType: 'deleteContentBackward' })
           } else if (!hasMod && key === 'Delete') {
             const cur = target.value ?? ''
@@ -681,7 +1045,9 @@
             const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : cur.length
             const nextVal = start !== end ? cur.slice(0, start) + cur.slice(end) : cur.slice(0, start) + cur.slice(end + 1)
             setNativeValue(target, nextVal)
-            try { target.setSelectionRange(start, start) } catch {}
+            try {
+              target.setSelectionRange(start, start)
+            } catch {}
             emitInputEvents(target, { data: null, inputType: 'deleteContentForward' })
           } else if (!hasMod && key.length === 1) {
             const cur = target.value ?? ''
@@ -689,7 +1055,9 @@
             const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : cur.length
             const nextVal = cur.slice(0, start) + key + cur.slice(end)
             setNativeValue(target, nextVal)
-            try { target.setSelectionRange(start + 1, start + 1) } catch {}
+            try {
+              target.setSelectionRange(start + 1, start + 1)
+            } catch {}
             emitInputEvents(target, { data: key, inputType: 'insertText' })
           } else if (!hasMod && key === 'Enter' && target instanceof HTMLInputElement && target.form) {
             if (typeof target.form.requestSubmit === 'function') target.form.requestSubmit()
@@ -740,8 +1108,10 @@
         } else if (typeof input.deltaX === 'number' || typeof input.deltaY === 'number') {
           window.scrollBy(Number(input.deltaX) || 0, Number(input.deltaY) || 0)
         } else {
-          const left = typeof input.x === 'number' ? input.x : typeof input.scrollX === 'number' ? input.scrollX : window.scrollX
-          const top = typeof input.y === 'number' ? input.y : typeof input.scrollY === 'number' ? input.scrollY : window.scrollY
+          const left =
+            typeof input.x === 'number' ? input.x : typeof input.scrollX === 'number' ? input.scrollX : window.scrollX
+          const top =
+            typeof input.y === 'number' ? input.y : typeof input.scrollY === 'number' ? input.scrollY : window.scrollY
           window.scrollTo({ left, top, behavior: 'auto' })
         }
         scheduleCapture(INPUT_FOLLOWUP_MS)
@@ -853,17 +1223,20 @@
       bannerEl.remove()
       bannerEl = null
     }
-    document.querySelectorAll(BANNER_SELECTOR).forEach(n => n.remove())
+    document.querySelectorAll(BANNER_SELECTOR).forEach((n) => n.remove())
   }
 
   // ---- Lifecycle ----
 
-  const onScroll = () => scheduleCapture(MUTATION_DEBOUNCE_MS)
+  const onScroll = () => scheduleCapture()
   const onFormChange = (e) => {
     if (isBannerNode(e.target)) return
-    scheduleCapture(250)
+    scheduleCapture(Math.min(getAdaptiveBackpressure().debounceMs, 250))
   }
-  const onNavChange = () => scheduleCapture(150)
+  const onNavChange = () => {
+    pendingStructuralChange = true
+    scheduleCapture(150)
+  }
 
   function startHosting(options = {}) {
     allowRemoteSecretTyping = Boolean(options.allowRemoteSecretTyping)
@@ -876,12 +1249,22 @@
     lastHash = null
     lastCanvasCaptureAt = 0
     canvasCache = new WeakMap()
+    mutationTimestamps = []
+    lastSnapshotBytes = 0
+    ewmaSnapshotBytes = 0
+    resetIncrementalState()
 
     mountBanner()
 
     observer = new MutationObserver((mutations) => {
-      const relevant = mutations.some(m => !isBannerNode(m.target))
-      if (relevant) scheduleCapture(MUTATION_DEBOUNCE_MS)
+      let relevantCount = 0
+      for (const m of mutations) {
+        if (!isBannerNode(m.target)) relevantCount++
+      }
+      if (relevantCount === 0) return
+      recordMutationsForBackpressure(relevantCount)
+      trackMutationsForIncremental(mutations)
+      scheduleCapture()
     })
     observer.observe(document.documentElement, {
       childList: true,
@@ -907,6 +1290,8 @@
   function stopHosting() {
     active = false
     lastHash = null
+    mutationTimestamps = []
+    resetIncrementalState()
     if (observer) {
       observer.disconnect()
       observer = null
