@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "license": "MIT",
   "description": "A live web page shared in a Chronolog room: everyone runs the page, clicks and typing travel over the room's log and direct links",
