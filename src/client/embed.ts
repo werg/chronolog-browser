@@ -7,7 +7,7 @@
 import { EXAMPLE, shareCommand, shareUri, toAddress, type SignIn } from './address.js'
 import { h, icon, type IconName } from './dom.js'
 import type { PeerLinks } from './peers.js'
-import { Room, newId, type PersonalSite, type RoomSession } from './room.js'
+import { Room, newId, sessionPrincipalId, type PersonalSite, type RoomSession } from './room.js'
 import { replayView } from './replay-view.js'
 import { exportBoardCsv, exportBoardJson, filterBoardCards, scoreOfCard, sortBoardCards, type BoardSortBy } from '../shared/board.js'
 import { BUILT_IN_SHARED_LENSES, decodeSharedLens, encodeSharedLens, inspectSharedLensCapabilities, verifySharedLensSignature } from '../shared/lenses.js'
@@ -72,7 +72,7 @@ export function mountSharedBrowser(container: HTMLElement | ShadowRoot, {
   let matchHostView = false
   let pendingSelection: { quote: string; at?: Anchor } | null = null
   let reach = publicByLog(session)
-  const me = session.publicKeyHex
+  const me = sessionPrincipalId(session)
   const roomIsPublic = (): boolean | undefined => reach ?? isPublic()
   // A name someone gave themselves comes with their key, so that nobody passes for another person.
   const name = (device: string): string => {

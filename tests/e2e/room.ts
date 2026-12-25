@@ -109,18 +109,18 @@ export async function until<T>(check: () => Promise<T>, what: string, timeoutMs 
 export async function openRoom({ site, visibility = 'private', ...options }: { site: string; visibility?: 'private' | 'public' } & Partial<Omit<CompanionOptions, 'browser'>>): Promise<TestRoom> {
   const closers: Array<() => unknown> = []
   const said: string[] = []
-  const owner = createLogIdentity({ accountId: 'app-owner' })
-  const host: LogServiceHost = openLogServiceHost({ identity: createLogIdentity({ accountId: 'service' }), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const host: LogServiceHost = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const group = randomBytes(32).toString('hex')
   const key = generateEpochKey()
   const secret = visibility === 'private'
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.service.info().anchorKeyHex, { slackMs: 5000, intervalMs: 0 }), creator: owner, grants: [],
+    finality: notaryPolicy(host.service.info().voterId, { quietMs: 5000, intervalMs: 0 }), creator: owner, creatorAccountId: 'app-owner', grants: [],
     domains: [{ domain: 'app', privacy: { content: secret ? { group } : 'public' }, isDefaultDomain: true, topics: [BROWSER_TOPIC] }], ...(secret ? { initialGroups: [groupEpoch(group, key)] } : {}),
   } as Parameters<typeof createLog>[1])
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   closers.push(() => app.close())
-  if (secret) app.session.setGroupKey(group, 1, key)
+  if (secret) app.session.setGroupKey(group, key)
   /** A page's host seals the room's key to new members. */
   const serve = async (): Promise<void> => {
     await app.sync()

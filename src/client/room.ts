@@ -18,6 +18,8 @@ import type { Frame, Head } from '../shared/wire.js'
 
 /** The part of a Chronolog session the view needs; `LogApplicationSession` and page sessions fit. */
 export interface RoomSession {
+  readonly id?: string
+  readonly identity?: { readonly id?: string; readonly publicKey?: string } | null
   readonly publicKeyHex: string
   readonly signals?: Partial<Signals>
   readonly content?: ContentStore
@@ -29,6 +31,10 @@ export interface RoomSession {
   readView(): Promise<{ query(topic: string, request: unknown): Promise<unknown>; release(): unknown }>
   onChange(listener: () => void): () => void
   sync?(): Promise<unknown>
+}
+
+export function sessionPrincipalId(session: Pick<RoomSession, 'id' | 'identity' | 'publicKeyHex'>): string {
+  return session.id ?? session.identity?.id ?? session.publicKeyHex
 }
 
 export interface RoomHandlers {
@@ -187,14 +193,17 @@ export class Room {
   /** Actions made before this device's log knew their page, or before the hoster shows it. */
   private held: PageOp[] = []
 
+  private readonly selfId: string
+
   constructor(
     private readonly session: RoomSession,
     private readonly topic: string,
     private readonly links: PeerLinks | null,
     private readonly on: RoomHandlers,
   ) {
+    this.selfId = sessionPrincipalId(session)
     this.mesh = new BlobMesh(links, this.downloads)
-    this.unlogged = new LiveLedger(session.publicKeyHex, topic, session.signals?.send ? (session.signals as Signals) : undefined, device => session.isWriter?.(device) ?? false, () => void this.refresh(false).catch(() => {}))
+    this.unlogged = new LiveLedger(this.selfId, topic, session.signals?.send ? (session.signals as Signals) : undefined, device => session.isWriter?.(device) ?? false, () => void this.refresh(false).catch(() => {}))
     this.unlogged.tell = head => this.host?.broadcast(head)
     const off = session.onChange(() => void this.refresh().catch(() => {}))
     const leave = (): void => {
@@ -233,7 +242,7 @@ export class Room {
   }
 
   private async writeLive(command: string, input: Record<string, unknown>): Promise<string | null> {
-    if (this.host) return this.unlogged.write(this.session.publicKeyHex, command, input)
+    if (this.host) return this.unlogged.write(this.selfId, command, input)
     const { channel } = this
     if (!channel) throw new Error('no connection to the person sharing')
     const id = newId()
@@ -332,7 +341,7 @@ export class Room {
     clearTimeout(this.leveling)
     this.leveling = setTimeout(() => {
       const { turned, page } = this
-      if (!turned || this.closed || this.solo || this.preparing || turned.pageId !== page?.head.id || turned.author === this.session.publicKeyHex || this.nudges >= 8) return
+      if (!turned || this.closed || this.solo || this.preparing || turned.pageId !== page?.head.id || turned.author === this.selfId || this.nudges >= 8) return
       const [mine, theirs] = [this.address, this.addresses.get(String(turned.author)) ?? ''].map(zoomOf)
       if (mine == null || theirs == null || Math.abs(theirs - mine) < 0.5) return
       this.nudges++
@@ -341,9 +350,9 @@ export class Room {
     }, ZOOMED_MS)
   }
 
-  get isHost(): boolean { return this.summary?.host === this.session.publicKeyHex }
-  mayAct(device = this.session.publicKeyHex): boolean { return device === this.summary?.host || this.summary?.seats[device]?.role === 'controller' }
-  get isMember(): boolean { return this.isHost || Boolean(this.summary?.seats[this.session.publicKeyHex]) }
+  get isHost(): boolean { return this.summary?.host === this.selfId }
+  mayAct(device = this.selfId): boolean { return device === this.summary?.host || this.summary?.seats[device]?.role === 'controller' }
+  get isMember(): boolean { return this.isHost || Boolean(this.summary?.seats[this.selfId]) }
 
   // ---- The link to the hoster ----
 
@@ -435,7 +444,7 @@ export class Room {
   }
 
   async startHosting({ url, code, newcomers, label, record, keepRoom = false }: { url: string; code: string; newcomers: 'controller' | 'viewer'; label: string; record: boolean; keepRoom?: boolean }): Promise<void> {
-    const host = await HostLink.connect(url, code, this.session.publicKeyHex, {
+    const host = await HostLink.connect(url, code, this.selfId, {
       onFrame: frame => { this.incoming = this.incoming.then(() => this.hear(frame)).catch(() => {}) },
       onLive: (from, frame) => this.live(from, frame),
       onLeft: device => {
@@ -549,7 +558,7 @@ export class Room {
       structuredHtml: meta.structuredHtml,
       attributes: meta.attributes,
       anchor: meta.anchor ?? null,
-      addedBy: this.session.publicKeyHex,
+      addedBy: this.selfId,
       now: Date.now(),
     })
     return this.write('board-add', { card: { ...extracted, id: newId(), ...(meta.notes ? { notes: meta.notes } : {}) } })
@@ -589,7 +598,7 @@ export class Room {
       status: 200,
       needs: [],
       cookies: [],
-      by: this.session.publicKeyHex,
+      by: this.selfId,
       seed: 1,
       now: Date.now(),
     }
@@ -893,11 +902,11 @@ export class Room {
   /** False: the others do not see this person's pointer. */
   pointing = true
 
-  isHere(device: string): boolean { return device === this.session.publicKeyHex || (this.link === 'open' && device === this.summary?.host) || this.heard.has(device) }
+  isHere(device: string): boolean { return device === this.selfId || (this.link === 'open' && device === this.summary?.host) || this.heard.has(device) }
 
   private tellHere(head: Record<string, unknown>): void {
     const all: Head = { ...head, t: 'here' }
-    if (this.host) this.host.broadcast({ ...all, by: this.session.publicKeyHex })
+    if (this.host) this.host.broadcast({ ...all, by: this.selfId })
     else this.channel?.send(all)
   }
 
@@ -917,7 +926,7 @@ export class Room {
 
   private meet(head: Head): void {
     const by = String(head.by)
-    if (by === this.session.publicKeyHex || !this.summary?.seats[by]) return
+    if (by === this.selfId || !this.summary?.seats[by]) return
     if (head.gone) {
       this.heard.delete(by)
       this.addresses.delete(by)
@@ -947,7 +956,7 @@ export class Room {
       this.filePickerBy = head.pf ? by : null
       this.on.onMode()
     }
-    if (head.handoff === this.session.publicKeyHex && by === this.summary?.host) {
+    if (head.handoff === this.selfId && by === this.summary?.host) {
       this.on.onHandoff?.(by, String(head.hu ?? ''))
     }
     if (!known) this.on.onPresence()
@@ -960,7 +969,7 @@ export class Room {
       this.follow(by)
       this.on.onGather(by)
     }
-    if (head.want === this.session.publicKeyHex && !this.solo) this.page?.sandbox.where()
+    if (head.want === this.selfId && !this.solo) this.page?.sandbox.where()
     if (!this.page || head.page !== this.page.head.id) return
     if (head.draw && !this.solo) {
       this.on.onDraw?.(by, head.draw as { id: string; pts: number[]; done?: boolean })
