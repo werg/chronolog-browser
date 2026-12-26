@@ -33,9 +33,9 @@
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.browser.json",
-    "test": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js dist/tests/e2e/*.test.js",
+    "test": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js && CHRONOLOG_FILTERS=off node --test --test-concurrency=2 dist/tests/e2e/*.test.js",
     "test:unit": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/unit/*.test.js",
-    "test:e2e": "npm run build && CHRONOLOG_FILTERS=off node --test dist/tests/e2e/*.test.js",
+    "test:e2e": "npm run build && CHRONOLOG_FILTERS=off node --test --test-concurrency=2 dist/tests/e2e/*.test.js",
     "bench": "npm run build && node scripts/bench.mjs"
   },
   "dependencies": {
