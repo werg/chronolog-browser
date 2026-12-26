@@ -22,6 +22,7 @@ export const ROOT = join(import.meta.dirname, '../../..')
 const SESSION = join(ROOT, 'node_modules/@chronolog/peer-session')
 
 const APP = `
+import { QuickJsSandbox } from '@chronolog/peer-session/kernel'
 import { LogApplicationSession, MemoryBytesStore, connectLogService, createLogIdentity, decodeLogWire, encodeLogWire } from '@chronolog/peer-session/log-service'
 import { mountSharedBrowser } from './dist/client/viewer.js'
 const host = connectLogService(location.origin + '/log')
@@ -29,7 +30,7 @@ const host = connectLogService(location.origin + '/log')
 const known = sessionStorage.identity
 const identity = known ? decodeLogWire(known) : createLogIdentity()
 sessionStorage.identity = encodeLogWire(identity)
-const app = await LogApplicationSession.open({ genesis: decodeLogWire(GENESIS_WIRE), identity, host, store: new MemoryBytesStore(), peers: {} })
+const app = await LogApplicationSession.open({ genesis: decodeLogWire(GENESIS_WIRE), identity, host, store: new MemoryBytesStore(), sandbox: new QuickJsSandbox(), peers: {} })
 if (!known) await app.join({ inviteToken: await (await fetch('/invite')).text() })
 while (!app.isMember() || app.status.missingKeys.length) { await app.sync(); await new Promise(r => setTimeout(r, 50)) }
 // What a page's \`attachment.rtc\` is.
@@ -110,7 +111,8 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
   const closers: Array<() => unknown> = []
   const said: string[] = []
   const owner = createLogIdentity()
-  const host: LogServiceHost = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  let url = ''
+  const host: LogServiceHost = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), origins: origin => origin === url })
   const group = randomBytes(32).toString('hex')
   const key = generateEpochKey()
   const secret = visibility === 'private'
@@ -177,7 +179,7 @@ export async function openRoom({ site, visibility = 'private', ...options }: { s
     })
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
   closers.push(() => { wss.clients.forEach(c => c.terminate()); server.closeAllConnections(); server.close() })
 
   const origin = new URL(site).origin
