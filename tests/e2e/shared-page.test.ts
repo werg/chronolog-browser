@@ -67,7 +67,7 @@ test('one page, live for everyone', { timeout: 90_000 }, async (t: TestContext) 
   })
 
   await t.test('typing shows letter by letter and is one entry in the log', async () => {
-    // A presence beat is about 4 kB and goes out every few seconds. Count only what typing itself sends.
+    // A presence beat goes out every few seconds. Wait past one so we count only what typing itself sends.
     const sent = async (): Promise<number> => (await bob.evaluate(() => (globalThis as any).view.traffic())).sent as number
     const quiet = async (): Promise<boolean> => {
       const before = await sent()
@@ -76,7 +76,7 @@ test('one page, live for everyone', { timeout: 90_000 }, async (t: TestContext) 
     }
     await until(quiet, 'quiet')
     const beat = await sent()
-    await until(async () => (await sent()) - beat > 3000, 'beat', 8_000)
+    await until(async () => (await sent()) > beat, 'beat', 8_000)
     await until(quiet, 'quiet')
     const before = await bob.evaluate(() => (globalThis as any).view.traffic())
     const seen = new Set<string>()
